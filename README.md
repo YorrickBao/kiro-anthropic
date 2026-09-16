@@ -161,8 +161,8 @@ http://127.0.0.1:27890/health      # 健康检查
 页面以**账号卡片（Card）**为核心，池里每个账号一张卡：
 
 - **账号信息**：账号邮箱、备注、provider、authMethod、该账号的 region / profileArn、令牌过期状态与倒计时、打码后的 access token。邮箱在登录/导入时经 `getUsageLimits` 解析。每张卡片可逐个删除对应账号。
-- **额度信息**：卡片上展示该账号的订阅级别、剩余 / 已用 / 总额度（credits，带进度条）、重置日期、试用额度（若在生效期）、超额封顶 / 单价 / 状态。额度来自控制面 `management.<region>.kiro.dev/getUsageLimits`，**每账号**缓存 60s。
-- **模型信息**：卡片上的「模型」按钮，点击后弹出 popover 显示该账号可用模型的 ID、名称、最大输入 / 输出 tokens、effort 档位（与 `/v1/models` 同源）。
+- **额度信息**：卡片上展示该账号的订阅级别、剩余 / 已用 / 总额度（credits，带进度条）、重置日期、试用额度（若在生效期）、超额封顶 / 单价 / 状态；2.21.x 后端返回**加购包**与**赠送 credit 包**时一并展示（加购 used/limit、各赠送包余额与到期日）。额度来自控制面 `management.<region>.kiro.dev/getUsageLimits`，**每账号**缓存 60s。
+- **模型信息**：卡片上的「模型」按钮，点击后弹出 popover 显示该账号可用模型的 ID（后端 `defaultModel` 命中者带「默认」徽标）、名称、最大输入 / 输出 tokens、倍率、effort 档位与缓存能力（含每请求断点上限 / 每断点最小 tokens，与 `/v1/models` 同源）。
 - **手动排序**：每张卡片有 ↑/↓ 按钮，可手动调整账号在管理页的显示顺序；**仅影响展示**，不改变请求分发与轮询（见下节）。顺序持久化于 `accounts.json`，并随号池导出/导入迁移；排序后新登录/导入的账号排在末尾。
 - **手动刷新令牌**：每张卡片有「刷新令牌」按钮，可单独强制刷新该账号的 SSO-OIDC 令牌；账号区标题处另有「刷新全部令牌」按钮，一次刷新池内全部账号。两者都走与自动保活相同的 singleflight 协调路径，刷新成功后立即拉取该账号最新额度。
 - **添加账号（企业 IdC）**：填入 Identity Center 的 **Start URL** 与 **Region**（可加备注）即可发起登录，见下节；也可点「导入本机凭据」把当前 Kiro 桌面端账号纳入池。
@@ -421,7 +421,7 @@ OpenAI 客户端   ──/v1/responses─────────►  (本地 :1
 
 - **运行时**：`runtime.<region>.kiro.dev` + `X-Amz-Target: AmazonCodeWhispererStreamingService.GenerateAssistantResponse`；请求成员 `conversationState` / `profileArn` / `agentMode` / `additionalModelRequestFields`（顶层 `systemPrompt` 至 2.20.1 仍被后端 400 拒绝，实测于 2026-09-01）。
 - **userInputMessage 成员**：`content` / `modelId` / `origin` / `userInputMessageContext` / `images` / `documents` / `cachePoint`（2026-09-01 实测 `documents` 与 `cachePoint:{"type":"default"}` 均被接受）。
-- **控制面**：`management.<region>.kiro.dev` 的 `ListAvailableModels`（target 名 `KiroControlPlaneBearerService.*` 与 `AmazonCodeWhispererService.*` 均被接受，2026-09-01 实测）、`ListAvailableProfiles`、`GET /getUsageLimits`。
+- **控制面**：`management.<region>.kiro.dev` 的 `ListAvailableModels`（target 名 `KiroControlPlaneBearerService.*` 与 `AmazonCodeWhispererService.*` 均被接受，2026-09-01 实测；响应含顶层 `defaultModel`，**真实线形为对象 `{"modelId":"auto"}`**，解析兼容裸字符串；并可能携带 `nextToken` 分页——本服务已实现跟随，上限 8 页）、`ListAvailableProfiles`、`GET /getUsageLimits`（CREDIT 条目新增 `bonuses` / `addOnMetadata` 成员，宽松解析：形状意外时置空而不是让整个额度解码失败）。
 - **已知差异**：模型目录按**出口**个性化——同一账号经代理与直连拿到的列表可能不同（无 Claude → 有 Claude），排查"模型缺失"问题时先确认出口路径。
 
 注意：模型列表按账号/出口实时变化，代码中不注入任何静态模型；`fallbackModels` 仅在账号池完全无法获取列表时兜底 `/v1/models`。

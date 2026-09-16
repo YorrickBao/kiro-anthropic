@@ -1,7 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -190,4 +195,158 @@ func TestMapStopReason(t *testing.T) {
 	for in, want := range cases {
 		assert.Equalf(t, want, mapStopReason(in), "mapStopReason(%q)", in)
 	}
+}
+
+// --- ListAvailableModels: defaultModel flagging + defensive pagination ---
+
+// fakeListCreds satisfies kiroCredentials for control-plane unit tests.
+type fakeListCreds struct{ token, region, arn string }
+
+func (f fakeListCreds) accessToken(context.Context) (string, error) { return f.token, nil }
+func (f fakeListCreds) apiRegion() string                           { return f.region }
+func (f fakeListCreds) profileArn(context.Context) (string, error)  { return f.arn, nil }
+func (f fakeListCreds) machineID() string                           { return "" }
+func (f fakeListCreds) refresh(context.Context) error               { return nil }
+
+func TestListModelsFlagsBackendDefault(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		require.NoError(t, json.Unmarshal(body, &req))
+		if req["nextToken"] != nil {
+			t.Errorf("single-page response must not be followed by a nextToken request: %v", req)
+		}
+		// defaultModel as the backend really sends it: an object (captured
+		// wire shape, e.g. {"modelId":"auto"}).
+		writeJSON(w, http.StatusOK, map[string]any{
+			"models":       []map[string]any{{"modelId": "a-model"}, {"modelId": "b-model"}},
+			"defaultModel": map[string]any{"modelId": "b-model"},
+		})
+	}))
+	defer srv.Close()
+	client := &http.Client{Transport: &rewriteTransport{host: srv.URL[7:], scheme: "http"}}
+
+	models, err := (&KiroClient{client: client}).ListModels(context.Background(), fakeListCreds{token: "tok", region: "us-east-1"})
+	require.NoError(t, err)
+	require.Len(t, models, 2)
+	assert.False(t, models[0].Default)
+	assert.True(t, models[1].Default, "defaultModel must flag the matching entry")
+}
+
+func TestListModelsFollowsNextToken(t *testing.T) {
+	var bodies []map[string]any
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		mu.Lock()
+		bodies = append(bodies, req)
+		mu.Unlock()
+		if req["nextToken"] == "page-2" {
+			writeJSON(w, http.StatusOK, map[string]any{"models": []map[string]any{{"modelId": "c-model"}}})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"models":       []map[string]any{{"modelId": "a-model"}, {"modelId": "b-model"}},
+			"defaultModel": "c-model", // bare-string form must also resolve
+			"nextToken":    "page-2",
+		})
+	}))
+	defer srv.Close()
+	client := &http.Client{Transport: &rewriteTransport{host: srv.URL[7:], scheme: "http"}}
+
+	models, err := (&KiroClient{client: client}).ListModels(context.Background(), fakeListCreds{token: "tok", region: "us-east-1"})
+	require.NoError(t, err)
+	require.Len(t, models, 3)
+	ids := []string{models[0].ModelID, models[1].ModelID, models[2].ModelID}
+	assert.Equal(t, []string{"a-model", "b-model", "c-model"}, ids)
+	assert.True(t, models[2].Default, "defaultModel on a later page must still be flagged")
+	require.Len(t, bodies, 2)
+	assert.Nil(t, bodies[0]["nextToken"])
+	assert.Equal(t, "page-2", bodies[1]["nextToken"], "second page must carry the token")
+	assert.Equal(t, "AI_EDITOR", bodies[1]["origin"])
+}
+
+// --- GetUsageLimits: bonus packs + add-on metadata (lenient decode) ---
+
+func TestParseKiroUsageBonusPacksAndAddOn(t *testing.T) {
+	raw := []byte(`{
+	  "nextDateReset": 1758000000,
+	  "usageBreakdownList": [{
+	    "resourceType": "CREDIT", "displayName": "Credit", "unit": "CREDIT",
+	    "currentUsage": 10, "usageLimit": 100,
+	    "bonuses": [
+	      {"name": "June promo", "currentUsage": 2, "usageLimit": 50, "expiresAt": 1790000000},
+	      {"name": "Legacy pack", "currentUsageWithPrecision": 1.5, "usageLimitWithPrecision": 20.5, "expiresAt": "2026-12-31T00:00:00Z"}
+	    ],
+	    "addOnMetadata": {"addOns": [{"a": 1}, {"b": 2}], "addOnTotalUsage": 4, "addOnTotalLimit": 500}
+	  }]
+	}`)
+	u, err := parseKiroUsage(raw)
+	require.NoError(t, err)
+	require.NotNil(t, u.Credit)
+	require.Len(t, u.Credit.BonusPacks, 2)
+	bp := u.Credit.BonusPacks[0]
+	assert.Equal(t, "June promo", bp.Name)
+	assert.Equal(t, float64(2), bp.Used)
+	assert.Equal(t, float64(50), bp.Total)
+	assert.Equal(t, "2026-09-21T14:13:20Z", bp.ExpiresAt, "numeric expiry is unix seconds -> RFC3339")
+	assert.Equal(t, "2026-12-31T00:00:00Z", u.Credit.BonusPacks[1].ExpiresAt, "string expiry passes through")
+	require.NotNil(t, u.Credit.AddOn)
+	assert.Equal(t, 2, u.Credit.AddOn.Count, "list addOns render as a pack count")
+	assert.Equal(t, float64(4), u.Credit.AddOn.Used)
+	assert.Equal(t, float64(500), u.Credit.AddOn.Limit)
+	// The strict balance path is untouched by the new members.
+	assert.Equal(t, float64(10), u.Credit.Used)
+	assert.Equal(t, float64(100), u.Credit.Limit)
+}
+
+func TestParseKiroUsageToleratesUnexpectedBonusShape(t *testing.T) {
+	// A backend that reshapes bonuses/addOnMetadata must not fail the usage
+	// decode that the routing path depends on.
+	raw := []byte(`{
+	  "usageBreakdownList": [{
+	    "resourceType": "CREDIT", "displayName": "Credit",
+	    "currentUsage": 1, "usageLimit": 9,
+	    "bonuses": "unexpected",
+	    "addOnMetadata": {"addOns": "countless", "addOnTotalLimit": 7}
+	  }]
+	}`)
+	u, err := parseKiroUsage(raw)
+	require.NoError(t, err)
+	require.NotNil(t, u.Credit)
+	assert.Nil(t, u.Credit.BonusPacks)
+	require.NotNil(t, u.Credit.AddOn)
+	assert.Equal(t, float64(7), u.Credit.AddOn.Limit)
+	assert.Zero(t, u.Credit.AddOn.Count, "non-list/non-numeric addOns yields no count")
+}
+
+// TestListModelsRealCaptureShape replays a verbatim ListAvailableModels
+// response captured from the real backend (kiro-cli recorded traffic, 2026-07):
+// defaultModel is an OBJECT, and model entries carry promptCaching. Both were
+// mis-modeled once — this fixture locks the wire shapes in.
+func TestListModelsRealCaptureShape(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+		  "defaultModel": {"modelId": "auto"},
+		  "models": [
+		    {"description":"Models chosen by task for optimal usage and consistent quality","modelId":"auto","modelName":"Auto","promptCaching":{"maximumCacheCheckpointsPerRequest":4,"minimumTokensPerCacheCheckpoint":1024,"supportsPromptCaching":true},"rateMultiplier":1.0,"rateUnit":"Credit","supportedInputTypes":["TEXT","IMAGE"],"tokenLimits":{"maxInputTokens":1000000,"maxOutputTokens":64000}},
+		    {"modelId":"claude-opus-4.8","modelName":"Claude Opus 4.8","promptCaching":{"supportsPromptCaching":false},"tokenLimits":{"maxInputTokens":1000000,"maxOutputTokens":128000}}
+		  ]
+		}`))
+	}))
+	defer srv.Close()
+	client := &http.Client{Transport: &rewriteTransport{host: srv.URL[7:], scheme: "http"}}
+
+	models, err := (&KiroClient{client: client}).ListModels(context.Background(), fakeListCreds{token: "tok", region: "us-east-1"})
+	require.NoError(t, err, "the captured defaultModel object shape must not fail the decode")
+	require.Len(t, models, 2)
+	assert.Equal(t, "auto", models[0].ModelID)
+	require.NotNil(t, models[0].PromptCaching)
+	assert.True(t, models[0].PromptCaching.SupportsPromptCaching)
+	assert.Equal(t, 4, models[0].PromptCaching.MaximumCacheCheckpointsPerRequest)
+	assert.Equal(t, 1024, models[0].PromptCaching.MinimumTokensPerCacheCheckpoint)
+	assert.True(t, models[0].Default, "object defaultModel flags the auto entry")
+	assert.False(t, models[1].Default)
 }

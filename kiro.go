@@ -736,6 +736,29 @@ type kiroCreditUsage struct {
 	FreeTrialActive bool    `json:"free_trial_active,omitempty"`
 	FreeTrialUsed   float64 `json:"free_trial_used,omitempty"`
 	FreeTrialLimit  float64 `json:"free_trial_limit,omitempty"`
+	// Bonus credit packs and purchased add-on credits attached to the CREDIT
+	// breakdown line (2.21.x wire members `bonuses` / `addOnMetadata`). Decoded
+	// leniently: an unexpected upstream shape yields nil, never an error.
+	BonusPacks []kiroBonusPack `json:"bonus_packs,omitempty"`
+	AddOn      *kiroAddOnUsage `json:"add_on,omitempty"`
+}
+
+// kiroBonusPack is one granted credit pack on the CREDIT line's `bonuses`
+// list, with its own balance and expiry (mirrors how the official CLI lists
+// "Bonus Credits" beside the plan balance).
+type kiroBonusPack struct {
+	Name      string  `json:"name,omitempty"`
+	Used      float64 `json:"used"`
+	Total     float64 `json:"total"`
+	ExpiresAt string  `json:"expires_at,omitempty"` // RFC3339 or verbatim, best effort
+}
+
+// kiroAddOnUsage summarizes purchased add-on credits (CREDIT line member
+// `addOnMetadata`: add_ons / add_on_total_limit / add_on_total_usage).
+type kiroAddOnUsage struct {
+	Count int     `json:"count,omitempty"` // number of packs, when the wire carries a list
+	Used  float64 `json:"used"`
+	Limit float64 `json:"limit"`
 }
 
 // usageLimitsWire mirrors the fields of a GetUsageLimits response we care about.
@@ -771,6 +794,12 @@ type usageLimitsWire struct {
 			UsageLimit                float64 `json:"usageLimit"`
 			UsageLimitWithPrecision   float64 `json:"usageLimitWithPrecision"`
 		} `json:"freeTrialInfo"`
+		// Decoded leniently after the strict pass (see parseBonusPacks /
+		// parseAddOnMetadata): their inner shapes are newer than the ones this
+		// service live-verified, so a mismatch must not fail the whole usage
+		// decode.
+		Bonuses       json.RawMessage `json:"bonuses,omitempty"`
+		AddOnMetadata json.RawMessage `json:"addOnMetadata,omitempty"`
 	} `json:"usageBreakdownList"`
 }
 
@@ -838,6 +867,91 @@ func pick(precise, fallback float64) float64 {
 	return fallback
 }
 
+// parseBonusPacks decodes the CREDIT line's `bonuses` member into packs.
+// Lenient by design: the member is newer than the shapes this service
+// live-verified, so any mismatch (wrong container, string expiry, absent
+// fields) yields nil or a best-effort pack instead of a decode error on the
+// hot usage path.
+func parseBonusPacks(raw json.RawMessage) []kiroBonusPack {
+	if len(raw) == 0 {
+		return nil
+	}
+	var packs []struct {
+		Name                      string          `json:"name"`
+		CurrentUsage              float64         `json:"currentUsage"`
+		CurrentUsageWithPrecision float64         `json:"currentUsageWithPrecision"`
+		UsageLimit                float64         `json:"usageLimit"`
+		UsageLimitWithPrecision   float64         `json:"usageLimitWithPrecision"`
+		ExpiresAt                 json.RawMessage `json:"expiresAt"`
+	}
+	if err := json.Unmarshal(raw, &packs); err != nil {
+		return nil
+	}
+	var out []kiroBonusPack
+	for _, p := range packs {
+		out = append(out, kiroBonusPack{
+			Name:      p.Name,
+			Used:      pick(p.CurrentUsageWithPrecision, p.CurrentUsage),
+			Total:     pick(p.UsageLimitWithPrecision, p.UsageLimit),
+			ExpiresAt: parseFlexibleTimestamp(p.ExpiresAt),
+		})
+	}
+	return out
+}
+
+// parseAddOnMetadata decodes the CREDIT line's `addOnMetadata` member
+// ({addOns, addOnTotalLimit, addOnTotalUsage}). `addOns` may be a pack list or
+// a bare count depending on tier; both render as a pack count. Lenient like
+// parseBonusPacks: nil on any surprise.
+func parseAddOnMetadata(raw json.RawMessage) *kiroAddOnUsage {
+	if len(raw) == 0 {
+		return nil
+	}
+	var m struct {
+		AddOns          json.RawMessage `json:"addOns"`
+		AddOnTotalUsage float64         `json:"addOnTotalUsage"`
+		AddOnTotalLimit float64         `json:"addOnTotalLimit"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	if m.AddOnTotalLimit == 0 && m.AddOnTotalUsage == 0 && len(m.AddOns) == 0 {
+		return nil
+	}
+	addOn := &kiroAddOnUsage{Used: m.AddOnTotalUsage, Limit: m.AddOnTotalLimit}
+	var list []any
+	if err := json.Unmarshal(m.AddOns, &list); err == nil {
+		addOn.Count = len(list)
+	} else {
+		var n float64
+		if err := json.Unmarshal(m.AddOns, &n); err == nil {
+			addOn.Count = int(n)
+		}
+	}
+	return addOn
+}
+
+// parseFlexibleTimestamp renders a wire timestamp as RFC3339 when it is a Unix
+// seconds number (the breakdown entries use the same epoch convention as
+// nextDateReset), passes through RFC3339 strings verbatim, and returns ""
+// for anything else.
+func parseFlexibleTimestamp(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var secs float64
+	if err := json.Unmarshal(raw, &secs); err == nil && secs > 0 {
+		return time.Unix(int64(secs), 0).UTC().Format(time.RFC3339)
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if _, err := time.Parse(time.RFC3339, s); err == nil {
+			return s
+		}
+	}
+	return ""
+}
+
 // parseKiroUsage turns a raw GetUsageLimits body into a kiroUsage. The CREDIT
 // breakdown line drives the balance; an ACTIVE free trial is merged into the
 // totals. Raw is retained verbatim for full display.
@@ -880,6 +994,8 @@ func parseKiroUsage(raw []byte) (*kiroUsage, error) {
 			c.Used += c.FreeTrialUsed
 			c.Limit += c.FreeTrialLimit
 		}
+		c.BonusPacks = parseBonusPacks(b.Bonuses)
+		c.AddOn = parseAddOnMetadata(b.AddOnMetadata)
 		c.Remaining = c.Limit - c.Used
 		if c.Remaining < 0 {
 			c.Remaining = 0
@@ -950,8 +1066,47 @@ func (c *KiroClient) getUsageOnce(ctx context.Context, creds kiroCredentials) ([
 	return body, resp.StatusCode, nil
 }
 
+// listAvailableModelsWire mirrors a ListAvailableModels response. defaultModel
+// names the account's default model — the resolution target for client
+// "auto"/"default" requests; the real backend sends it as an object
+// ({"modelId": "auto"}, seen in a captured response), so it is decoded
+// leniently via defaultModelID. nextToken pages the catalog: the official
+// CLI's smithy model carries maxResults/nextToken (though its client never
+// loops), so we follow the token defensively when the backend starts paging.
+type listAvailableModelsWire struct {
+	Models       []kiroModelInfo `json:"models"`
+	DefaultModel json.RawMessage `json:"defaultModel"`
+	NextToken    string          `json:"nextToken"`
+}
+
+// defaultModelID extracts the default model id from the defaultModel member:
+// an object {"modelId": "..."} (the observed wire shape) or a bare string.
+// Any other shape yields "".
+func defaultModelID(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var obj struct {
+		ModelID string `json:"modelId"`
+	}
+	if err := json.Unmarshal(raw, &obj); err == nil && obj.ModelID != "" {
+		return obj.ModelID
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	return ""
+}
+
+// listModelsPageLimit bounds the defensive pagination loop: far beyond any
+// observed catalog size, so a backend echo of nextToken cannot spin forever.
+const listModelsPageLimit = 8
+
 // ListModels queries the Kiro control plane for the model IDs available to this
-// account (KiroControlPlaneBearerService.ListAvailableModels).
+// account (KiroControlPlaneBearerService.ListAvailableModels). When the
+// response names a defaultModel, the matching entry is flagged Default so
+// client "auto" requests resolve to the backend's own default.
 func (c *KiroClient) ListModels(ctx context.Context, creds kiroCredentials) ([]kiroModelInfo, error) {
 	token, err := creds.accessToken(ctx)
 	if err != nil {
@@ -959,35 +1114,62 @@ func (c *KiroClient) ListModels(ctx context.Context, creds kiroCredentials) ([]k
 	}
 	arn, _ := creds.profileArn(ctx) // best effort; some tiers don't need it
 
-	reqBody := map[string]any{"origin": "AI_EDITOR"}
-	if arn != "" {
-		reqBody["profileArn"] = arn
-	}
-	payload, _ := json.Marshal(reqBody)
-
 	endpoint := fmt.Sprintf("https://management.%s.kiro.dev/", creds.apiRegion())
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-amz-json-1.0")
-	req.Header.Set("X-Amz-Target", "KiroControlPlaneBearerService.ListAvailableModels")
-	applyKiroHeaders(req, token, creds.machineID())
 
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &kiroHTTPError{Status: resp.StatusCode, Body: readSnippet(resp.Body)}
+	var merged []kiroModelInfo
+	var defaultModel string
+	nextToken := ""
+	for page := 0; ; page++ {
+		reqBody := map[string]any{"origin": "AI_EDITOR"}
+		if arn != "" {
+			reqBody["profileArn"] = arn
+		}
+		if nextToken != "" {
+			reqBody["nextToken"] = nextToken
+		}
+		payload, _ := json.Marshal(reqBody)
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/x-amz-json-1.0")
+		req.Header.Set("X-Amz-Target", "KiroControlPlaneBearerService.ListAvailableModels")
+		applyKiroHeaders(req, token, creds.machineID())
+
+		resp, err := c.client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		var out listAvailableModelsWire
+		decodeErr := func() error {
+			defer resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				return &kiroHTTPError{Status: resp.StatusCode, Body: readSnippet(resp.Body)}
+			}
+			return json.NewDecoder(resp.Body).Decode(&out)
+		}()
+		if decodeErr != nil {
+			return nil, fmt.Errorf("decode models: %w", decodeErr)
+		}
+
+		merged = append(merged, out.Models...)
+		if id := defaultModelID(out.DefaultModel); id != "" {
+			defaultModel = id
+		}
+		if out.NextToken == "" || page+1 >= listModelsPageLimit {
+			break
+		}
+		nextToken = out.NextToken
 	}
 
-	var out struct {
-		Models []kiroModelInfo `json:"models"`
+	if defaultModel != "" {
+		for i := range merged {
+			if strings.EqualFold(merged[i].ModelID, defaultModel) {
+				merged[i].Default = true
+				break
+			}
+		}
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("decode models: %w", err)
-	}
-	return out.Models, nil
+	return merged, nil
 }

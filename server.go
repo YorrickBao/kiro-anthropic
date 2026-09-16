@@ -424,10 +424,18 @@ func modelInfoJSON(m kiroModelInfo, now string) map[string]any {
 	if len(m.SupportedInputTypes) > 0 {
 		info["supported_input_types"] = m.SupportedInputTypes
 	}
+	if m.Default || m.IsDefault {
+		info["default"] = true
+	}
 	if m.PromptCaching != nil {
-		info["prompt_caching"] = map[string]any{
-			"supported": m.PromptCaching.SupportsPromptCaching,
+		pc := map[string]any{"supported": m.PromptCaching.SupportsPromptCaching}
+		if m.PromptCaching.MinimumTokensPerCacheCheckpoint > 0 {
+			pc["minimum_tokens_per_cache_checkpoint"] = m.PromptCaching.MinimumTokensPerCacheCheckpoint
 		}
+		if m.PromptCaching.MaximumCacheCheckpointsPerRequest > 0 {
+			pc["maximum_cache_checkpoints_per_request"] = m.PromptCaching.MaximumCacheCheckpointsPerRequest
+		}
+		info["prompt_caching"] = pc
 	}
 
 	effortCap := map[string]any{"supported": false}

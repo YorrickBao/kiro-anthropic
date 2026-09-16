@@ -1126,3 +1126,29 @@ func TestModelInfoJSONOMPAliases(t *testing.T) {
 	assert.Equal(t, "M1", info["display_name"])
 	assert.Equal(t, "model", info["type"])
 }
+
+func TestModelInfoJSONDefaultAndCachingConstraints(t *testing.T) {
+	m := kiroModelInfo{ModelID: "m1", ModelName: "Model One", Default: true}
+	m.PromptCaching = &struct {
+		SupportsPromptCaching             bool `json:"supportsPromptCaching"`
+		MaximumCacheCheckpointsPerRequest int  `json:"maximumCacheCheckpointsPerRequest,omitempty"`
+		MinimumTokensPerCacheCheckpoint   int  `json:"minimumTokensPerCacheCheckpoint,omitempty"`
+	}{
+		SupportsPromptCaching:             true,
+		MaximumCacheCheckpointsPerRequest: 4,
+		MinimumTokensPerCacheCheckpoint:   2048,
+	}
+	info := modelInfoJSON(m, "2026-09-16T00:00:00Z")
+	assert.Equal(t, true, info["default"])
+	pc := info["prompt_caching"].(map[string]any)
+	assert.Equal(t, true, pc["supported"])
+	assert.Equal(t, 4, pc["maximum_cache_checkpoints_per_request"])
+	assert.Equal(t, 2048, pc["minimum_tokens_per_cache_checkpoint"])
+
+	// A plain model exposes neither key.
+	plain := modelInfoJSON(kiroModelInfo{ModelID: "m2", ModelName: "Two"}, "x")
+	_, hasDefault := plain["default"]
+	assert.False(t, hasDefault)
+	_, hasCaching := plain["prompt_caching"]
+	assert.False(t, hasCaching)
+}

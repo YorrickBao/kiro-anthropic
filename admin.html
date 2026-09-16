@@ -630,6 +630,14 @@ function usageHtml(u) {
       <div class="stat"><div class="lbl" style="display:flex;justify-content:space-between"><span>已用 / 总</span><span>${Math.round(pct)}%</span></div><div class="big">${fmtNum(c.used)} <span class="muted">/ ${fmtNum(c.limit)}</span></div>
         <div class="bar"><span style="width:${barPct.toFixed(1)}%"></span></div></div>${overageStat}
     </div>`;
+    if (c.add_on && (c.add_on.limit > 0 || c.add_on.used > 0)) {
+      const packs = c.add_on.count ? ` · ${c.add_on.count} 包` : "";
+      html += `<div class="muted" style="font-size:12px;margin-top:8px">加购：${fmtNum(c.add_on.used)} / ${fmtNum(c.add_on.limit)} credits${packs}</div>`;
+    }
+    if (c.bonus_packs && c.bonus_packs.length) {
+      html += c.bonus_packs.map(p =>
+        `<div class="muted" style="font-size:12px;margin-top:4px">赠送包 ${esc(p.name || "bonus")}：${fmtNum(p.used)} / ${fmtNum(p.total)}${p.expires_at ? ` · 至 ${fmtDate(p.expires_at)}` : ""}</div>`).join("");
+    }
     html += `<div class="muted" style="font-size:12px;margin-top:8px">重置：${fmtDate(u.reset_at)}${c.free_trial_active ? " · 试用生效中" : ""}</div>`;
   }
   return html;
@@ -746,13 +754,19 @@ function renderModels(models, body) {
         : `<span class="pill">${esc(m.status)}</span>`;
       const expandable = hasDetail && (m.description || (m.supported_input_types && m.supported_input_types.length) || (m.prompt_caching && m.prompt_caching.supported));
       const marker = expandable ? `<span class="caret">▶</span>` : "";
+      const defBadge = (m.default || m.isDefault) ? ` <span class="pill ok">默认</span>` : "";
       // Detail row content
       let detailCells = [];
       if (m.description) detailCells.push(`<dt>描述</dt><dd>${esc(m.description)}</dd>`);
       if (m.supported_input_types && m.supported_input_types.length) detailCells.push(`<dt>输入类型</dt><dd>${esc(m.supported_input_types.join(" / "))}</dd>`);
-      if (m.prompt_caching && m.prompt_caching.supported) detailCells.push(`<dt>缓存</dt><dd><span class="pill ok">Prompt Caching</span></dd>`);
+      if (m.prompt_caching && m.prompt_caching.supported) {
+        const bits = ['<span class="pill ok">Prompt Caching</span>'];
+        if (m.prompt_caching.maximum_cache_checkpoints_per_request) bits.push(`每请求 ≤ ${m.prompt_caching.maximum_cache_checkpoints_per_request} 个断点`);
+        if (m.prompt_caching.minimum_tokens_per_cache_checkpoint) bits.push(`每断点 ≥ ${fmtNum(m.prompt_caching.minimum_tokens_per_cache_checkpoint)} tokens`);
+        detailCells.push(`<dt>缓存</dt><dd>${bits.join(" · ")}</dd>`);
+      }
       const mainRow = `<tr${expandable ? ` class="expandable" data-idx="${i}"` : ""}>
-        <td style="white-space:nowrap">${marker}<code>${esc(m.id)}</code><button class="copy" data-copy="${esc(m.id)}" type="button" title="复制">⧉</button></td>
+        <td style="white-space:nowrap">${marker}<code>${esc(m.id)}</code>${defBadge}<button class="copy" data-copy="${esc(m.id)}" type="button" title="复制">⧉</button></td>
         <td>${esc(m.display_name || "")}</td>
         <td class="num">${ctxTxt}</td>
         <td class="ctr">${rateTxt}</td>

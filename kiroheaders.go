@@ -26,13 +26,15 @@ import (
 // the re-alignment checklist live in README "与 kiro-cli 版本对齐".
 // ---------------------------------------------------------------------------
 
-const kiroCLIVersion = "2.20.1"
+const kiroCLIVersion = "2.21.4"
 
 // kiroUABase renders the official kiro-cli User-Agent template:
 //
 //	KiroCLI/<version> KAS/ md/appVersion-<version> app/AmazonQ-For-CLI
 //
-// (extracted from the kiro-cli 2.20.1 binary; the KAS segment ships empty).
+// (extracted from the kiro-cli 2.21.4 binary; the KAS segment ships empty,
+// and the os/<platform> variant seen in 2.21.4 belongs to the v3 KAS child
+// process, not the v1 wire client).
 // machineID, when non-empty, is appended as a per-installation fingerprint so
 // an account pool does not look like N sessions on a single anonymous host.
 func kiroUABase(machineID string) string {

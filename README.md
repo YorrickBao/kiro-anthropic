@@ -395,6 +395,7 @@ OpenAI 客户端   ──/v1/responses─────────►  (本地 :1
 | 日期 | kiro-cli 版本 | 说明 |
 |---|---|---|
 | 2026-09-01 | **2.20.1**（Homebrew cask `kiro-cli`） | 首次系统性对齐 |
+| 2026-09-16 | **2.21.4**（`/Applications/Kiro CLI.app`） | UA 模板逐字未变（`KAS/` 空、无 `os/` 段），仅版本号对齐；2.21.4 新增的 `clientCacheConfig` / `InvokeMCP` / `x-amzn-kiro-profile-arn` / 社交刷新端点（`prod.<region>.auth.desktop.kiro.dev/refreshToken`）本版均未采用 |
 
 对齐方式：从 kiro-cli 二进制提取 smithy 客户端模型（`strings` 即可，Rust 编译保留了 wire 字段名），核对以下要点；版本升级后建议重跑一遍：
 
@@ -402,7 +403,7 @@ OpenAI 客户端   ──/v1/responses─────────►  (本地 :1
 
 客户端身份不是一个字符串，而是**一组必须互相自洽的表面**。本项目曾因只改了其中一个面、且用了未经发点验证的字符串而错了一版（详见下方教训）：
 
-| 身份面 | 当前值（2.20.1） | 代码位置 |
+| 身份面 | 当前值（2.21.4） | 代码位置 |
 |---|---|---|
 | `User-Agent` | `KiroCLI/<版本>[-<账号指纹>] KAS/ md/appVersion-<版本> app/AmazonQ-For-CLI` | `kiroheaders.go` `kiroUserAgent` |
 | `X-Amz-User-Agent` | `KiroCLI/<版本>`（bare，无指纹） | `kiroheaders.go` `kiroAmzUserAgent` |

@@ -120,6 +120,20 @@ export NO_PROXY=127.0.0.1,localhost
 
 Claude Code 会自动发送 `x-claude-code-session-id`。服务会先去除首尾空白；非空且不超过 1024 bytes 时，该值同时用于账号亲和与进程内 `conversationId` 复用。映射在 24 小时无活动后过期，服务重启后重新生成；未传、全空白或超长 header 则每个 `/v1/messages` 请求使用新的随机 UUID。
 
+### auto mode classifier 提示（Claude Code ≥ 2.1.278）
+
+auto mode 下 Claude Code 会请求 API 服务端执行安全检查（请求体携带 `safeguards` 字段，期待响应含 `safeguard_results`）。本服务的上游是 Kiro，无法执行 Anthropic 的服务端检查，字段会被忽略，于是 Claude Code 回退到本地 classifier，并在会话中提示一次 [auto mode classifier billing](https://code.claude.com/docs/en/auto-mode-classifier-billing)。这不影响任何功能，只是 classifier 请求按 token 计费——经本服务转发时消耗 Kiro 额度。
+
+给 Claude Code 设 `CLAUDE_CODE_AUTO_MODE_SERVER=0`（shell 或 `~/.claude/settings.json` 的 `env` 键）即可不再请求服务端检查，提示随之消失：
+
+```json
+{
+  "env": {
+    "CLAUDE_CODE_AUTO_MODE_SERVER": "0"
+  }
+}
+```
+
 ---
 
 ## 命令

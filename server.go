@@ -1389,6 +1389,10 @@ func (s *Server) openStream(ctx context.Context, kreq *kiroRequest, areq *anthro
 	knownDepleted := false
 	runtimeAttempts := 0
 	preSendLeaseRefreshes := 0
+	// verifyErr remembers a usage-fetch failure from strict-account verification.
+	// It is only surfaced when the request ends with no other, more accurate
+	// upstream failure.
+	var verifyErr error
 	affinityKey := accountAffinityFrom(ctx)
 	requeueUnsent := func(id string) bool {
 		if preSendLeaseRefreshes >= maxPreSendLeaseRefreshes {
@@ -1437,9 +1441,16 @@ dispatch:
 					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
-					lastErr = err
 					if (errors.Is(err, errAccountRevisionChanged) || errors.Is(err, errUsageObservationStale)) && requeueUnsent(picked.verifyID) {
 						continue
+					}
+					// A usage-fetch failure says nothing about the account's
+					// runtime health. Skip the account for this request rather
+					// than failing it: a healthy-but-unverifiable account must
+					// not take the whole request down, and the fetch error must
+					// not mask a more accurate upstream failure already recorded.
+					if lastErr == nil {
+						verifyErr = err
 					}
 					tried[picked.verifyID] = true
 				} else if u == nil || u.Credit == nil || u.Credit.Remaining <= 0 {
@@ -1673,6 +1684,13 @@ dispatch:
 		}
 	}
 	if lastErr == nil {
+		if verifyErr != nil {
+			// Nothing was sent and no upstream call failed; the last obstacle
+			// was a usage-fetch failure while verifying strict accounts. This
+			// beats errAccountPoolDepleted because a depleted mark elsewhere in
+			// the pool does not prove the unverifiable account is spent too.
+			return nil, verifyErr
+		}
 		if knownDepleted {
 			return nil, errAccountPoolDepleted
 		}

@@ -1487,6 +1487,35 @@ func TestMessagesBonusOnlySurvivesUsageReconcile(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, body)
 }
 
+// TestMessagesUsageFetchFailureSkipsAccountWithoutMaskingUpstreamError: a
+// strict account whose GetUsage fails is skipped for the request; the first
+// request still surfaces the real upstream 402, and a retry reports the usage
+// failure instead of a misleading pool-exhausted signal.
+func TestMessagesUsageFetchFailureSkipsAccountWithoutMaskingUpstreamError(t *testing.T) {
+	s, _, _ := quotaTestUpstream(t, nil, // usage: always 500 "usage down"
+		func(w http.ResponseWriter, tok string) {
+			if tok == "Bearer a" {
+				w.WriteHeader(http.StatusPaymentRequired)
+				_, _ = w.Write([]byte(`{"message":"quota exceeded"}`))
+				return
+			}
+			_, _ = w.Write(contentFrame("ok"))
+		})
+	require.NoError(t, discardChanged(s.accounts.SetOverageEnabledChanged("b", false)))
+	require.True(t, applyFreshUsage(t, s.selector, "a", testBaseUsage(), usageObservationAuthoritative))
+
+	h := s.Handler()
+	code, body := quotaSend(t, h, "usage-fetch-regression")
+	require.Equal(t, http.StatusPaymentRequired, code, body)
+	assert.Contains(t, body, "quota exceeded", "the real upstream failure must not be masked")
+
+	code, body = quotaSend(t, h, "usage-fetch-regression")
+	require.Equal(t, http.StatusBadGateway, code, body)
+	assert.Contains(t, body, "usage down")
+	assert.NotContains(t, body, "account pool quota exhausted",
+		"an unverifiable account is not proof of an exhausted pool")
+}
+
 // TestMessagesSessionRecoversAfterInStreamQuotaError: a serviceQuotaExceededError
 // after visible content cannot fail over (SSE already started) and is passed
 // through as 402, but the depleted account is parked and the same session's

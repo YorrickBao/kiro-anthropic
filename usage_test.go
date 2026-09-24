@@ -105,6 +105,41 @@ func TestParseKiroUsageFreeTrialMerged(t *testing.T) {
 	}
 }
 
+// TestParseKiroUsageRemainingMergesBonusAndAddOn verifies that bonus credit
+// packs and purchased add-on credits count toward Remaining. The runtime keeps
+// spending them after the plan balance is gone, so a bonus-only account must
+// not be routed as depleted.
+func TestParseKiroUsageRemainingMergesBonusAndAddOn(t *testing.T) {
+	body := `{
+  "nextDateReset": 1785542400.0,
+  "overageConfiguration": { "overageStatus": "DISABLED" },
+  "usageBreakdownList": [{
+    "resourceType": "CREDIT", "displayName": "Credit", "unit": "CREDIT",
+    "currentUsage": 2000, "usageLimit": 2000,
+    "bonuses": [
+      { "name": "June promo", "currentUsage": 20, "usageLimit": 50 },
+      { "name": "Drained pack", "currentUsage": 10, "usageLimit": 10 }
+    ],
+    "addOnMetadata": { "addOns": 2, "addOnTotalUsage": 40, "addOnTotalLimit": 100 }
+  }]
+}`
+	u, err := parseKiroUsage([]byte(body))
+	if err != nil {
+		t.Fatalf("parseKiroUsage: %v", err)
+	}
+	c := u.Credit
+	if c == nil {
+		t.Fatal("credit breakdown missing")
+	}
+	// Plan 0 + bonus left 30 + add-on left 60 = 90; the drained pack adds nothing.
+	if c.Remaining != 90 {
+		t.Errorf("remaining = %v, want 90 (0 plan + 30 bonus + 60 add-on)", c.Remaining)
+	}
+	if len(c.BonusPacks) != 2 || c.AddOn == nil {
+		t.Errorf("bonus packs = %v, add-on = %v; want 2 packs and one add-on", c.BonusPacks, c.AddOn)
+	}
+}
+
 func TestFriendlySubscriptionType(t *testing.T) {
 	cases := map[string]string{
 		"Q_DEVELOPER_STANDALONE_PRO_PLUS": "Pro+",

@@ -1317,3 +1317,201 @@ func TestOpenStreamColdCacheFallsBackToMapModel(t *testing.T) {
 	require.Len(t, rt.sentModels, 1)
 	assert.Equal(t, "claude-opus-4.8", rt.sentModels[0], "dated name maps to claude-opus-4.8 via the static fallback")
 }
+
+// ---------------------------------------------------------------------------
+// Quota-classification regressions: a healthy account must not be starved by
+// usage-shape or usage-fetch problems while another account is depleted.
+// ---------------------------------------------------------------------------
+
+// quotaUsageBody returns a GetUsageLimits body with the plan balance spent and
+// bonus credits left, mirroring accounts whose runtime keeps serving on bonus.
+func quotaUsageBody(bonusLeft, addOnLeft float64) string {
+	body := map[string]any{
+		"nextDateReset": 1785542400.0,
+		"usageBreakdownList": []map[string]any{{
+			"resourceType": "CREDIT", "displayName": "Credit", "unit": "CREDIT",
+			"currentUsage": 100, "usageLimit": 100,
+		}},
+	}
+	if bonusLeft > 0 {
+		body["usageBreakdownList"].([]map[string]any)[0]["bonuses"] = []map[string]any{
+			{"name": "promo", "currentUsage": 0, "usageLimit": bonusLeft},
+		}
+	}
+	if addOnLeft > 0 {
+		body["usageBreakdownList"].([]map[string]any)[0]["addOnMetadata"] = map[string]any{
+			"addOns": 1, "addOnTotalUsage": 0, "addOnTotalLimit": addOnLeft,
+		}
+	}
+	return string(jsonMustMarshal(body))
+}
+
+func jsonMustMarshal(v any) []byte {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return raw
+}
+
+// quotaTestUpstream backs a two-account pool ["a","b"] with a scripted
+// upstream: claude-sonnet-5 for everyone, runtime behavior and GetUsageLimits
+// per token. sends records runtime Send Authorization headers in arrival order.
+func quotaTestUpstream(t *testing.T,
+	usage func(w http.ResponseWriter, tok string),
+	runtime func(w http.ResponseWriter, tok string),
+) (s *Server, rt *fakeRuntime, sends func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var seen []string
+	rt = newFakeRuntime(t)
+	rt.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tok := r.Header.Get("Authorization")
+		if r.URL.Path == "/getUsageLimits" {
+			if usage != nil {
+				usage(w, tok)
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"usage down"}`))
+			return
+		}
+		if r.Header.Get("X-Amz-Target") == "KiroControlPlaneBearerService.ListAvailableModels" {
+			writeJSON(w, http.StatusOK, map[string]any{"models": []kiroModelInfo{{ModelID: "claude-sonnet-5"}}})
+			return
+		}
+		mu.Lock()
+		seen = append(seen, tok)
+		mu.Unlock()
+		if runtime != nil {
+			runtime(w, tok)
+			return
+		}
+		_, _ = w.Write(contentFrame("ok"))
+	}))
+	t.Cleanup(rt.srv.Close)
+	s = serverWithPool(t, rt, "a", "b")
+	return s, rt, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), seen...)
+	}
+}
+
+func quotaSend(t *testing.T, h http.Handler, session string) (int, string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(
+		`{"model":"claude-sonnet-5","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set(claudeCodeSessionIDHeader, session)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Code, rec.Body.String()
+}
+
+// writeRawUsage writes a raw GetUsageLimits JSON body.
+func writeRawUsage(w http.ResponseWriter, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(body))
+}
+
+// TestMessagesBonusOnlyAccountTakesOverAfterDepletion: "a" truly exhausts
+// (HTTP 402) while strict no-overage "b" is bonus-only — plan spent, runtime
+// still serving. Before the fix, b's usage verified as remaining=0, the pool
+// looked exhausted, and same-session retries kept returning 402 forever.
+func TestMessagesBonusOnlyAccountTakesOverAfterDepletion(t *testing.T) {
+	s, _, sends := quotaTestUpstream(t,
+		func(w http.ResponseWriter, tok string) {
+			if tok == "Bearer b" {
+				writeRawUsage(w, quotaUsageBody(50, 0))
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"unexpected usage probe"}`))
+		},
+		func(w http.ResponseWriter, tok string) {
+			if tok == "Bearer a" {
+				w.WriteHeader(http.StatusPaymentRequired)
+				_, _ = w.Write([]byte(`{"message":"quota exceeded"}`))
+				return
+			}
+			_, _ = w.Write(contentFrame("ok"))
+		})
+	require.NoError(t, discardChanged(s.accounts.SetOverageEnabledChanged("b", false)))
+	require.True(t, applyFreshUsage(t, s.selector, "a", testBaseUsage(), usageObservationAuthoritative))
+
+	h := s.Handler()
+	code, body := quotaSend(t, h, "quota-regression")
+	require.Equal(t, http.StatusOK, code, body)
+	code, body = quotaSend(t, h, "quota-regression")
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, []string{"Bearer a", "Bearer b", "Bearer b"}, sends(),
+		"first request fails over from a to bonus-only b; retries stay on b")
+}
+
+// TestMessagesBonusOnlySurvivesUsageReconcile: an overage-enabled account
+// observed healthy at base keeps routing when a later authoritative reconcile
+// sees the plan spent but bonus credits left.
+func TestMessagesBonusOnlySurvivesUsageReconcile(t *testing.T) {
+	s, _, _ := quotaTestUpstream(t,
+		func(w http.ResponseWriter, tok string) {
+			if tok == "Bearer b" {
+				writeRawUsage(w, quotaUsageBody(50, 0))
+				return
+			}
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"message":"unexpected usage probe"}`))
+		},
+		func(w http.ResponseWriter, tok string) {
+			if tok == "Bearer a" {
+				w.WriteHeader(http.StatusPaymentRequired)
+				_, _ = w.Write([]byte(`{"message":"quota exceeded"}`))
+				return
+			}
+			_, _ = w.Write(contentFrame("ok"))
+		})
+	// b was observed healthy at base before its plan ran out.
+	require.True(t, applyFreshUsage(t, s.selector, "b", testBaseUsage(), usageObservationAuthoritative))
+
+	h := s.Handler()
+	code, body := quotaSend(t, h, "quota-reconcile")
+	require.Equal(t, http.StatusOK, code, body)
+
+	// Periodic reconcile observes b's new usage shape.
+	_, err := s.refreshUsage(context.Background(), "b", usageObservationAuthoritative)
+	require.NoError(t, err)
+	assert.False(t, s.selector.isDepleted("b"),
+		"bonus-only usage must not classify a runtime-healthy account as depleted")
+
+	code, body = quotaSend(t, h, "quota-reconcile")
+	require.Equal(t, http.StatusOK, code, body)
+}
+
+// TestMessagesSessionRecoversAfterInStreamQuotaError: a serviceQuotaExceededError
+// after visible content cannot fail over (SSE already started) and is passed
+// through as 402, but the depleted account is parked and the same session's
+// next request routes to the healthy account.
+func TestMessagesSessionRecoversAfterInStreamQuotaError(t *testing.T) {
+	s, _, sends := quotaTestUpstream(t, nil,
+		func(w http.ResponseWriter, tok string) {
+			if tok == "Bearer a" {
+				_, _ = w.Write(append(contentFrame("partial"),
+					exceptionFrame("serviceQuotaExceededError", "quota")...))
+				return
+			}
+			_, _ = w.Write(contentFrame("ok"))
+		})
+	require.True(t, applyFreshUsage(t, s.selector, "a", testBaseUsage(), usageObservationAuthoritative))
+	// keep "b" in the overage tier so the session's first pick is "a"
+	require.True(t, applyFreshUsage(t, s.selector, "b", testOverageUsage(), usageObservationAuthoritative))
+
+	h := s.Handler()
+	code, body := quotaSend(t, h, "in-stream-quota")
+	require.Equal(t, http.StatusPaymentRequired, code, body)
+	assert.Contains(t, body, "serviceQuotaExceededError")
+
+	code, body = quotaSend(t, h, "in-stream-quota")
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, []string{"Bearer a", "Bearer b"}, sends(),
+		"the same session must move off the depleted account on retry")
+}

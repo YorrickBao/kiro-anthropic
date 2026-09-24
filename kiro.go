@@ -722,8 +722,10 @@ type kiroUsage struct {
 	Raw               json.RawMessage  `json:"raw,omitempty"`
 }
 
-// kiroCreditUsage is the CREDIT line of usageBreakdownList, with free-trial
-// allowances merged in (matching how Kiro presents the combined balance).
+// kiroCreditUsage is the CREDIT line of usageBreakdownList. Remaining merges
+// the plan balance, an active free trial, bonus credit packs, and purchased
+// add-on credits, because the runtime spends all of them; it is the routing
+// balance, not just the plan line.
 type kiroCreditUsage struct {
 	DisplayName     string  `json:"display_name,omitempty"`
 	Unit            string  `json:"unit,omitempty"`
@@ -997,6 +999,21 @@ func parseKiroUsage(raw []byte) (*kiroUsage, error) {
 		c.BonusPacks = parseBonusPacks(b.Bonuses)
 		c.AddOn = parseAddOnMetadata(b.AddOnMetadata)
 		c.Remaining = c.Limit - c.Used
+		// Bonus packs and purchased add-on credits stay spendable on the runtime
+		// after the plan balance is gone, so they count toward Remaining just
+		// like an active free trial already does above. Without this, a
+		// bonus-only account is classified as depleted and starved even though
+		// every runtime request would succeed.
+		for _, pack := range c.BonusPacks {
+			if r := pack.Total - pack.Used; r > 0 {
+				c.Remaining += r
+			}
+		}
+		if c.AddOn != nil {
+			if r := c.AddOn.Limit - c.AddOn.Used; r > 0 {
+				c.Remaining += r
+			}
+		}
 		if c.Remaining < 0 {
 			c.Remaining = 0
 		}

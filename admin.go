@@ -43,7 +43,6 @@ func (s *Server) AdminHandler() http.Handler {
 	r.Post("/api/accounts/reorder", s.handleAccountReorder)
 	r.Post("/api/accounts/disable", s.handleAccountDisable)
 	r.Post("/api/accounts/overage", s.handleAccountOverage)
-	r.Post("/api/accounts/import", s.handleAccountImport)
 	r.Get("/api/accounts/export", s.handleAccountExport)
 	r.Post("/api/accounts/import-bundle", s.handleAccountImportBundle)
 	r.Post("/api/accounts/refresh", s.handleAccountRefresh)
@@ -290,42 +289,6 @@ func (s *Server) handleLoginCallback(w http.ResponseWriter, r *http.Request) {
 	// Pre-warm models and usage for the newly signed-in (or refreshed) account.
 	s.warmAccount(warmID)
 	renderCallbackPage(w, true, "Signed in successfully. You can close this window and return to the admin page.")
-}
-
-// handleAccountImport imports the credentials from the local Kiro auth cache
-// (the local Kiro token cache and its client registration) into the multi-account store.
-// An account already present is left untouched (reported via already_present),
-// never overwritten — see the dedup branch below for why.
-func (s *Server) handleAccountImport(w http.ResponseWriter, r *http.Request) {
-	if s.accounts == nil {
-		adminError(w, http.StatusServiceUnavailable, "account store is not configured")
-		return
-	}
-	acct, err := importLocalCredentials(r.Context(), s.login.client, localTokenFile)
-	if err != nil {
-		noteError(r.Context(), err.Error())
-		adminError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	if id, ok := s.accounts.FindDuplicate(*acct); ok {
-		// Same account already stored: leave it untouched rather than overwriting.
-		// A local import copies the Kiro desktop client's rotating refresh-token
-		// chain, so replacing a stored account with it makes the two contend for
-		// that chain (each refresh invalidates the other's token). An account added
-		// via independent sign-in owns a separate chain that does NOT disturb the
-		// client; overwriting it with imported credentials would downgrade it into
-		// a contending one. Skip so existing accounts keep the chain they arrived
-		// with; use re-sign-in to refresh a stored account's credentials.
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "already_present": true})
-		return
-	}
-	if err := s.accounts.Add(acct); err != nil {
-		adminError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	// Pre-warm models and usage for the newly imported account.
-	s.warmAccount(acct.ID)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": acct.ID, "already_present": false})
 }
 
 // maxImportBundleBytes caps the accepted import upload. A pool of a few hundred

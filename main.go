@@ -16,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"sync"
 	"syscall"
@@ -47,19 +46,6 @@ type Config struct {
 	AgentMode    string // Kiro agent mode, e.g. "vibe"
 	Log          bool   // enable request logging (off by default); logs to stdout unless LogFile is set
 	LogFile      string // if set, write the request log here instead of stdout ("none"/"off" disables)
-}
-
-// localTokenFile is the Kiro desktop token cache read by the admin
-// "import local credentials" button. A var so tests can point it at fixture
-// files; there is deliberately no CLI flag for it.
-var localTokenFile = defaultTokenFile()
-
-func defaultTokenFile() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".aws", "sso", "cache", "kiro-auth-token.json")
 }
 
 func main() {
@@ -314,7 +300,7 @@ func runServe(cfg *Config) error {
 	fmt.Printf("  outbound  : %s\n", proxyNote)
 	fmt.Printf("  accounts  : %d in pool (%s)\n", len(accounts.List()), cfg.AccountsFile)
 	if len(accounts.List()) == 0 {
-		fmt.Printf("  ! no accounts available — sign in or import one via the admin page:\n")
+		fmt.Printf("  ! no accounts available — sign in via the admin page:\n")
 		fmt.Printf("    http://%s\n", adminAddr)
 	}
 	if cfg.APIKey == "" {

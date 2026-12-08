@@ -71,9 +71,7 @@
 
 ## 前置条件
 
-1. 至少一个可用账号。两种方式任选其一（可并存）：
-   - **可选**：本机已安装 **Kiro** 桌面端并完成登录——可在管理页用「导入本机凭据」把其令牌缓存（`~/.aws/sso/cache/kiro-auth-token.json`）一键纳入池；
-   - 或在**管理页**登录企业 IdC 账号 / 点「导入本机凭据」把账号纳入池。
+1. 至少一个企业 IdC 账号：在**管理页**用其 Start URL 登录即可纳入池。
 2. 能访问 AWS / `*.kiro.dev`（国内一般需要代理，见下文）。
 3. 仅自行构建时需要 **Go 1.26+**。
 
@@ -83,7 +81,7 @@
 
 ```bash
 # 启动（默认 :17890，出站默认走 http://127.0.0.1:7890）
-# 账号 / 额度 / 模型都在管理页查看与导入
+# 账号 / 额度 / 模型都在管理页查看与管理
 ./kiro-anthropic serve
 
 # 检查并升级到 GitHub 最新 release（见下文“升级”一节）
@@ -174,12 +172,12 @@ http://127.0.0.1:27890/health      # 健康检查
 
 页面以**账号卡片（Card）**为核心，池里每个账号一张卡：
 
-- **账号信息**：账号邮箱、备注、provider、authMethod、该账号的 region / profileArn、令牌过期状态与倒计时、打码后的 access token。邮箱在登录/导入时经 `getUsageLimits` 解析。每张卡片可逐个删除对应账号。
+- **账号信息**：账号邮箱、备注、provider、authMethod、该账号的 region / profileArn、令牌过期状态与倒计时、打码后的 access token。邮箱在登录时经 `getUsageLimits` 解析。每张卡片可逐个删除对应账号。
 - **额度信息**：卡片上展示该账号的订阅级别、剩余 / 已用 / 总额度（credits，带进度条）、重置日期、试用额度（若在生效期）、超额封顶 / 单价 / 状态；2.21.x 后端返回**加购包**与**赠送 credit 包**时一并展示（加购 used/limit、各赠送包余额与到期日）。额度来自控制面 `management.<region>.kiro.dev/getUsageLimits`，**每账号**缓存 60s。
 - **模型信息**：卡片上的「模型」按钮，点击后弹出 popover 显示该账号可用模型的 ID（后端 `defaultModel` 命中者带「默认」徽标）、名称、最大输入 / 输出 tokens、倍率、effort 档位与缓存能力（含每请求断点上限 / 每断点最小 tokens，与 `/v1/models` 同源）。
 - **手动排序**：每张卡片有 ↑/↓ 按钮，可手动调整账号在管理页的显示顺序；**仅影响展示**，不改变请求分发与轮询（见下节）。顺序持久化于 `accounts.json`，并随号池导出/导入迁移；排序后新登录/导入的账号排在末尾。
 - **手动刷新令牌**：每张卡片有「刷新令牌」按钮，可单独强制刷新该账号的 SSO-OIDC 令牌；账号区标题处另有「刷新全部令牌」按钮，一次刷新池内全部账号。两者都走与自动保活相同的 singleflight 协调路径，刷新成功后立即拉取该账号最新额度。
-- **添加账号（企业 IdC）**：填入 Identity Center 的 **Start URL** 与 **Region**（可加备注）即可发起登录，见下节；也可点「导入本机凭据」把当前 Kiro 桌面端账号纳入池。
+- **添加账号（企业 IdC）**：填入 Identity Center 的 **Start URL** 与 **Region**（可加备注）即可发起登录，见下节。
 - 页面全局信息：出站代理、是否需要 api-key。
 
 数据源统一为 `/api/status.json`，返回一个 `accounts` 数组（每个元素含账号信息 + 该账号额度）与全局 `models`。
@@ -192,13 +190,14 @@ http://127.0.0.1:27890/health      # 健康检查
 
 #### 账号来源与凭据存储
 
-账号池由两种来源填充，都进**同一个池**，不区分主次：
+账号通过管理页 IdC 登录加入；迁移实例时可用「导出号池」/「导入号池」搬运已登录的账号：
 
 1. **管理页 IdC 登录**：填入 IdC 的 Start URL（形如 `https://your-org.awsapps.com/start`）与 Region，点「开始登录」；服务向 `oidc.<region>.amazonaws.com` 注册公共客户端，浏览器新窗口打开 AWS 授权页（**authorization_code + PKCE** 流程），批准后 AWS 回跳到 `/oauth/callback`，服务用授权码换取 `accessToken` / `refreshToken`，自动解析 `profileArn`，写入池。
-2. **管理页「导入本机凭据」按钮**：读取本地 Kiro 桌面端令牌缓存（`~/.aws/sso/cache/kiro-auth-token.json`）及其客户端注册文件（`<clientIdHash>.json`，找不到时扫描同目录），把当前 Kiro 桌面端账号一键纳入池。
+
+**不支持导入本机 Kiro 的凭据**：SSO-OIDC 的 `refreshToken` 每次刷新都会轮换，从 Kiro 客户端复制出来的令牌链会与本服务互相挤掉——一方刷新，另一方手里的 `refreshToken` 即失效。要使用某个账号，请在本服务里单独登录：独立登录拥有自己的客户端注册与令牌链，不影响 Kiro 客户端。
 
 - **去重**：新账号按身份去重（优先级 `profileArn` > `email` > `clientId + refreshToken`）；命中已有账号时**原地刷新**其凭据，不新增记录。
-- **每账号自带 region / profileArn**：登录/导入时确定并存进该账号自身记录，没有全局 region 覆盖。
+- **每账号自带 region / profileArn**：登录时确定并存进该账号自身记录，没有全局 region 覆盖。
 - **存储位置**：默认 `~/.kiro-anthropic/accounts.json`（可用 `--accounts-file` 覆盖）。目录 `0700`、文件 `0600`、原子写。文件含长期凭据（`refreshToken` / `clientSecret`），请妥善保管。
 - **自动续期（保活）**：`serve` 期间后台每 60s 扫描池，对已过期或距过期不足 5 分钟的账号，用其自带的 `clientId` / `clientSecret` / `refreshToken` 经 SSO-OIDC 自动刷新并写回；失败仅记日志、下轮重试。刷新经 singleflight 去重，与请求路径、管理页手动刷新共用同一协调，不会对同一账号并发发起多次 `CreateToken`。
 - **回跳与远程部署**：回调地址取自管理页请求的 Host（受回环校验保证是本机）。若服务部署在远程主机，请通过 SSH 端口转发访问管理页，使浏览器的 `localhost` 与服务端回环一致：
@@ -212,7 +211,7 @@ http://127.0.0.1:27890/health      # 健康检查
 
 `/v1/messages` **始终**从账号池动态选号，没有主账号概念（管理页的手动排序**不参与**选号，轮询/亲和始终基于账号创建时间序）：
 
-- **池空返回 503**：账号池为空时直接返回 **503**，提示去管理页登录或导入账号。
+- **池空返回 503**：账号池为空时直接返回 **503**，提示去管理页登录账号。
 - **额度优先级**：优先选择已知剩余额度为正的账号（Base + 生效中的试用 + 赠送包 + 加购包，与 runtime 实际可扣口径一致），以及允许透支但 Usage 尚为 Unknown 的账号；没有 ready preferred 账号时才使用已知 Overage；全部 ready 账号不可用时才回退到最早结束冷却的账号。已确认耗尽且不可透支的账号会被跳过。
 - **Usage 观测失败**：未开透支的账号需要先经 GetUsage 验证才会承接流量；查询失败时该账号本次请求跳过（不拖垮请求），只有池内再无任何可用账号时才如实返回 usage 错误，而不是误报“额度耗尽”。
 - **会话亲和 / 轮询**：有效 `x-claude-code-session-id` 在当前最高可用层内使用 rendezvous hash，尽量稳定落到同一账号；没有有效 session 时在该层 round-robin。优先级始终先于亲和性，因此高优先级账号恢复时可以接管请求。
@@ -368,9 +367,8 @@ providers:
 
 ## 区域说明
 
-没有全局区域参数。**每个账号的 region 在登录 / 导入时确定，随账号一起存储**，请求该账号时用它拼出 `oidc.<region>.amazonaws.com`（OIDC 令牌刷新）以及 `runtime.<region>.kiro.dev`（推理）/ `management.<region>.kiro.dev`（模型/profile/额度）。
+没有全局区域参数。**每个账号的 region 在登录时确定，随账号一起存储**，请求该账号时用它拼出 `oidc.<region>.amazonaws.com`（OIDC 令牌刷新）以及 `runtime.<region>.kiro.dev`（推理）/ `management.<region>.kiro.dev`（模型/profile/额度）。
 
-- 「导入本机凭据」：region 取自本地令牌里的 `region`。
 - 管理页 IdC 登录：region 就是你在「添加账号」时填入的 Region。
 
 因此不同账号可以位于不同区域，互不影响。
@@ -396,7 +394,7 @@ OpenAI 客户端   ──/v1/responses─────────►  (本地 :1
    (Claude Code / Codex / omp)
 ```
 
-- 鉴权：所有请求都从**账号池**取账号；池由两种来源填充——管理页 IdC 登录、管理页「导入本机凭据」按钮。每个账号自带 `region` / `profileArn`，后台自动用 SSO-OIDC `CreateToken` 刷新保活。池为空时 `/v1/messages` 返回 **503**（提示去管理页登录/导入）。
+- 鉴权：所有请求都从**账号池**取账号；池由管理页 IdC 登录填充。每个账号自带 `region` / `profileArn`，后台自动用 SSO-OIDC `CreateToken` 刷新保活。池为空时 `/v1/messages` 返回 **503**（提示去管理页登录）。
 - 会话：有效 `x-claude-code-session-id` 同时驱动账号 rendezvous affinity 和进程内 Kiro `conversationId` UUID 映射；一次入站请求的所有物理发送复用同一个 ID。
 - 推理：向 `https://runtime.<region>.kiro.dev` 发送 `AmazonCodeWhispererStreamingService.GenerateAssistantResponse`，解析其 `vnd.amazon.eventstream` 响应，再翻译回 Anthropic 的 SSE / JSON；`<region>` 取自被选中账号自身的记录。
 - 模型与 profile：通过 `https://management.<region>.kiro.dev` 的 `ListAvailableModels` / `ListAvailableProfiles` 获取。

@@ -21,8 +21,12 @@ import (
 //
 // This is the persistence layer for the account pool, the sole source of
 // accounts used to serve requests and control-plane calls. Accounts arrive via
-// startup import of the local Kiro cache, admin-page sign-in, or the import
-// button (see login.go).
+// admin-page sign-in or a bundle import (see login.go and admin.go).
+//
+// Importing the local Kiro client's token cache is deliberately unsupported:
+// SSO-OIDC refresh tokens rotate on every refresh, so a chain copied from the
+// client makes this service and the client invalidate each other's tokens. An
+// account must own an independent chain, which only a separate sign-in gives it.
 //
 // Credentials are long-lived secrets (refreshToken, clientSecret). The file is
 // written 0600 in a 0700 directory; callers should treat it as sensitive.
@@ -87,6 +91,9 @@ type accountRuntime struct {
 	Lifecycle  uint64
 	Credential uint64
 }
+
+// tokenRefreshBuffer is how long before real expiry we proactively refresh.
+const tokenRefreshBuffer = 5 * time.Minute
 
 // expiry parses ExpiresAt; zero time means unknown.
 func (a StoredAccount) expiry() time.Time {

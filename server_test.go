@@ -246,7 +246,7 @@ func TestAggregateModelUsageRejectsMixedAccountRevisions(t *testing.T) {
 	releaseModels := make(chan struct{})
 	var usageCalls atomic.Int32
 	s := newUsageBackedServer(t, false, func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Amz-Target") == "KiroControlPlaneBearerService.ListAvailableModels" {
+		if requestTarget(r) == "KiroControlPlaneBearerService.ListAvailableModels" {
 			close(modelsStarted)
 			<-releaseModels
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -487,7 +487,7 @@ func TestWarmAccountRetriesModelsAfterProfileBackfill(t *testing.T) {
 	var profileCalls atomic.Int32
 	var modelCalls atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.Header.Get("X-Amz-Target") {
+		switch requestTarget(r) {
 		case "AmazonCodeWhispererService.ListAvailableProfiles":
 			profileCalls.Add(1)
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -569,7 +569,7 @@ func TestWarmAccountBoundsAndCancelsModelFetch(t *testing.T) {
 	started := make(chan observation, 1)
 	done := make(chan error, 1)
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.Header.Get("X-Amz-Target") != "KiroControlPlaneBearerService.ListAvailableModels" {
+		if requestTarget(r) != "KiroControlPlaneBearerService.ListAvailableModels" {
 			return nil, context.Canceled
 		}
 		deadline, ok := r.Context().Deadline()
@@ -636,7 +636,7 @@ func TestWarmModelsStopsWhileJoiningExistingTokenRefresh(t *testing.T) {
 				"accessToken": "fresh-access", "refreshToken": "fresh-refresh",
 				"tokenType": "Bearer", "expiresIn": 3600,
 			})
-		case r.Header.Get("X-Amz-Target") == "KiroControlPlaneBearerService.ListAvailableModels":
+		case requestTarget(r) == "KiroControlPlaneBearerService.ListAvailableModels":
 			modelCalls.Add(1)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"models": []map[string]any{{"modelId": "claude-sonnet-5"}},
@@ -1005,12 +1005,12 @@ func TestWithReasoningRetry(t *testing.T) {
 }
 
 func TestIsThinkingSignatureError(t *testing.T) {
-	assert.True(t, isThinkingSignatureError(&kiroHTTPError{Status: 400, Body: `{"message":"bad","reason":"THINKING_SIGNATURE_INVALID"}`}),
+	assert.True(t, isThinkingSignatureError(&kiroHTTPError{Status: 400, ReasonCode: "THINKING_SIGNATURE_INVALID", Body: "bad"}),
 		"reason code should match")
 	// message sniff fallback when no machine reason present
 	assert.True(t, isThinkingSignatureError(&kiroHTTPError{Status: 400, Body: `The thinking signature is invalid`}),
 		"message sniff should match")
-	assert.False(t, isThinkingSignatureError(&kiroHTTPError{Status: 400, Body: `{"reason":"PROMPT_TOO_LONG"}`}),
+	assert.False(t, isThinkingSignatureError(&kiroHTTPError{Status: 400, ReasonCode: "PROMPT_TOO_LONG"}),
 		"unrelated reason should not match")
 	assert.False(t, isThinkingSignatureError(&kiroHTTPError{Status: 500, Body: `thinking signature`}),
 		"non-400 should not match")
@@ -1020,9 +1020,14 @@ func TestIsThinkingSignatureError(t *testing.T) {
 
 func TestIsPromptTooLongError(t *testing.T) {
 	assert.True(t, isPromptTooLongError(&kiroHTTPError{
-		Status: http.StatusBadRequest,
-		Body:   `{"message":"too long","reason":"PROMPT_TOO_LONG"}`,
-	}), "HTTP body reason should match")
+		Status:     http.StatusBadRequest,
+		ReasonCode: "CONTENT_LENGTH_EXCEEDS_THRESHOLD",
+		Body:       "prompt exceeds context",
+	}), "the context-length reason should match")
+	assert.True(t, isPromptTooLongError(&kiroHTTPError{
+		Status:     http.StatusRequestEntityTooLarge,
+		ReasonCode: "CONTENT_LENGTH_EXCEEDS_THRESHOLD",
+	}), "the runtime may also answer 413")
 	assert.True(t, isPromptTooLongError(&kiroHTTPError{
 		Status:     http.StatusBadRequest,
 		Body:       "prompt exceeds context",

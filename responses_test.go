@@ -8,7 +8,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,46 +17,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// ---- frame builders (raw Kiro event-stream bodies served by fakeRuntime) ----
-
-func responsesToolUseFrame(id, name, rawInput string, stop bool) []byte {
-	payload := fmt.Sprintf(`{"toolUseId":%q,"name":%q,"input":%s,"stop":%t}`, id, name, rawInput, stop)
-	headers := append(
-		esStringHeader(":message-type", "event"),
-		esStringHeader(":event-type", "toolUseEvent")...,
-	)
-	return esFrame(headers, []byte(payload))
-}
-
-func responsesMetadataFrame(reason string) []byte {
-	headers := append(
-		esStringHeader(":message-type", "event"),
-		esStringHeader(":event-type", "metadataEvent")...,
-	)
-	return esFrame(headers, []byte(`{"stopReason":"`+reason+`"}`))
-}
-
-func responsesReasoningFrame(text string) []byte {
-	headers := append(
-		esStringHeader(":message-type", "event"),
-		esStringHeader(":event-type", "reasoningContentEvent")...,
-	)
-	return esFrame(headers, []byte(`{"text":`+quoteJSON(text)+`}`))
-}
-
-func quoteJSON(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-func concatFrames(frames ...[]byte) []byte {
-	var out []byte
-	for _, f := range frames {
-		out = append(out, f...)
-	}
-	return out
-}
 
 // ---- SSE parsing helpers ----
 
@@ -309,7 +268,7 @@ func TestResponsesNonStreamFailureMapsUpstreamStatus(t *testing.T) {
 	rt := newFakeRuntime(t)
 	rt.bodies["Bearer a"] = concatFrames(
 		contentFrame("hi"),
-		exceptionFrame("ThrottlingException", "slow down"),
+		throttleFrame("slow down"),
 	)
 	s := serverWithPool(t, rt, "a")
 	rec := responsesPost(t, s, "/v1/responses", map[string]any{
@@ -322,6 +281,14 @@ func TestResponsesNonStreamFailureMapsUpstreamStatus(t *testing.T) {
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
 	assert.Contains(t, rec.Body.String(), `"type":"rate_limit_exceeded"`)
 	assert.Contains(t, rec.Body.String(), "slow down")
+}
+
+func TestResponsesQuotaCodeComesFromStatus(t *testing.T) {
+	// The upstream message need not mention quota or credits for an exhausted
+	// account to be reported as one.
+	status, code := mapUpstreamResponsesError(&kiroHTTPError{Status: http.StatusPaymentRequired, Body: "plan limit reached"})
+	assert.Equal(t, http.StatusPaymentRequired, status)
+	assert.Equal(t, "insufficient_quota", code)
 }
 func TestResponsesEasyInputMessageItems(t *testing.T) {
 	input := []map[string]any{
@@ -387,9 +354,9 @@ func eventItem(t *testing.T, ev sseEvent) map[string]any {
 func TestResponsesStreamHappyPath(t *testing.T) {
 	frames := concatFrames(
 		contentFrame("Hello "),
-		responsesToolUseFrame("t1", "shell", `{"cmd":"ls"}`, true),
+		toolUseFrame("t1", "shell", `{"cmd":"ls"}`, true),
 		contentFrame(" done"),
-		responsesMetadataFrame("END_TURN"),
+		metadataFrame("END_TURN"),
 	)
 	events, status := runResponsesStream(t, frames)
 	require.Equal(t, http.StatusOK, status)
@@ -467,7 +434,7 @@ func TestResponsesStreamHappyPath(t *testing.T) {
 func TestResponsesStreamFailedEvent(t *testing.T) {
 	frames := concatFrames(
 		contentFrame("hi"),
-		exceptionFrame("ThrottlingException", "slow down"),
+		throttleFrame("slow down"),
 	)
 	events, status := runResponsesStream(t, frames)
 	require.Equal(t, http.StatusOK, status)
@@ -488,9 +455,9 @@ func TestResponsesStreamFailedEvent(t *testing.T) {
 
 func TestResponsesStreamDropsReasoning(t *testing.T) {
 	frames := concatFrames(
-		responsesReasoningFrame("I should look at the files"),
+		reasoningFrame("I should look at the files"),
 		contentFrame("answer"),
-		responsesMetadataFrame("END_TURN"),
+		metadataFrame("END_TURN"),
 	)
 	events, status := runResponsesStream(t, frames)
 	require.Equal(t, http.StatusOK, status)
@@ -519,7 +486,7 @@ func TestResponsesStreamDropsReasoning(t *testing.T) {
 func TestResponsesStreamStripsLeakedToolMarker(t *testing.T) {
 	frames := concatFrames(
 		contentFrame("do it <function_calls>"),
-		responsesMetadataFrame("END_TURN"),
+		metadataFrame("END_TURN"),
 	)
 	events, status := runResponsesStream(t, frames)
 	require.Equal(t, http.StatusOK, status)
@@ -539,7 +506,7 @@ func TestResponsesStreamStripsLeakedToolMarker(t *testing.T) {
 func TestResponsesStreamMaxTokensIncomplete(t *testing.T) {
 	frames := concatFrames(
 		contentFrame("partial"),
-		responsesMetadataFrame("MAX_TOKENS"),
+		metadataFrame("MAX_TOKENS"),
 	)
 	events, status := runResponsesStream(t, frames)
 	require.Equal(t, http.StatusOK, status)
@@ -558,8 +525,8 @@ func TestResponsesNonStreamAggregates(t *testing.T) {
 	rt := newFakeRuntime(t)
 	rt.bodies["Bearer a"] = concatFrames(
 		contentFrame("Hello "),
-		responsesToolUseFrame("t1", "shell", `{"cmd":"ls"}`, true),
-		responsesMetadataFrame("END_TURN"),
+		toolUseFrame("t1", "shell", `{"cmd":"ls"}`, true),
+		metadataFrame("END_TURN"),
 	)
 	s := serverWithPool(t, rt, "a")
 	rec := responsesPost(t, s, "/v1/responses", map[string]any{

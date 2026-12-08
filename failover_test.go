@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -39,13 +40,18 @@ type fakeRuntime struct {
 	// modelsError marks tokens whose ListAvailableModels should fail, forcing the
 	// mapModel fallback path.
 	modelsError map[string]bool
-	// invalidModel marks tokens whose GenerateAssistantResponse Send returns a
-	// 400 INVALID_MODEL_ID (simulating a stale cached model list).
+	// invalidModel marks tokens whose model request is answered with the 404
+	// the runtime gives an unknown model (simulating a stale cached model list).
 	invalidModel map[string]bool
+	// truncated marks tokens whose stream is cut off mid-body: the response
+	// promises more bytes than it delivers, so the read fails after the content.
+	truncated map[string]bool
 	// modelsHook runs inside a model-list request before its response is written.
 	// Tests use it to mutate an account while model resolution is in flight.
 	modelsHook func(string)
-	// Recorded on each Send: the bearer token, modelId, and conversationId.
+	// Recorded on each Send: the operation it took, and the bearer token,
+	// modelId, and conversationId it carried.
+	modelTargets        []string
 	sendTokens          []string
 	sentModels          []string
 	sentConversationIDs []string
@@ -60,6 +66,7 @@ func newFakeRuntime(t *testing.T, bad ...string) *fakeRuntime {
 		modelsFor:          map[string][]kiroModelInfo{},
 		modelsError:        map[string]bool{},
 		invalidModel:       map[string]bool{},
+		truncated:          map[string]bool{},
 	}
 	for _, b := range bad {
 		f.badTokens[b] = true
@@ -81,7 +88,7 @@ func newFakeRuntime(t *testing.T, bad ...string) *fakeRuntime {
 		f.seen = append(f.seen, tok)
 
 		// management endpoint: ListAvailableModels.
-		if r.Header.Get("X-Amz-Target") == "KiroControlPlaneBearerService.ListAvailableModels" {
+		if requestTarget(r) == "KiroControlPlaneBearerService.ListAvailableModels" {
 			if f.modelsError[tok] {
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = w.Write([]byte(`{"message":"models down"}`))
@@ -96,26 +103,14 @@ func newFakeRuntime(t *testing.T, bad ...string) *fakeRuntime {
 			return
 		}
 
-		// runtime endpoint: GenerateAssistantResponse — record the sent modelId
-		// and conversationId.
-		if r.Header.Get("X-Amz-Target") == "AmazonCodeWhispererStreamingService.GenerateAssistantResponse" {
-			if raw, err := io.ReadAll(r.Body); err == nil {
-				var body struct {
-					ConversationState struct {
-						ConversationID string `json:"conversationId"`
-						CurrentMessage struct {
-							UserInputMessage struct {
-								ModelID string `json:"modelId"`
-							} `json:"userInputMessage"`
-						} `json:"currentMessage"`
-					} `json:"conversationState"`
-				}
-				if json.Unmarshal(raw, &body) == nil {
-					f.sentConversationIDs = append(f.sentConversationIDs, body.ConversationState.ConversationID)
-					if mid := body.ConversationState.CurrentMessage.UserInputMessage.ModelID; mid != "" {
-						f.sendTokens = append(f.sendTokens, tok)
-						f.sentModels = append(f.sentModels, mid)
-					}
+		// Model request: record the operation and what it carried.
+		if strings.HasSuffix(r.URL.Path, "/v1/responses") || requestTarget(r) == "KiroRuntimeService.GenerateAssistantResponse" {
+			if sent, err := decodeModelRequest(r); err == nil {
+				f.modelTargets = append(f.modelTargets, requestTarget(r))
+				f.sentConversationIDs = append(f.sentConversationIDs, sent.ConversationState.ConversationID)
+				if um := sent.ConversationState.CurrentMessage.UserInputMessage; um != nil && um.ModelID != "" {
+					f.sendTokens = append(f.sendTokens, tok)
+					f.sentModels = append(f.sentModels, um.ModelID)
 				}
 			}
 		}
@@ -126,8 +121,8 @@ func newFakeRuntime(t *testing.T, bad ...string) *fakeRuntime {
 			return
 		}
 		if f.invalidModel[tok] {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"__type":"com.amazon.kiro.runtimeservice#ValidationException","message":"Invalid model ID. Please select a different model to continue.","reason":"INVALID_MODEL_ID"}`))
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"message":"Invalid model ID: stale. Please select a different model to continue.","type":"not_found","param":"model","code":"model_not_found"}}`))
 			return
 		}
 		if f.badTokens[tok] {
@@ -135,35 +130,18 @@ func newFakeRuntime(t *testing.T, bad ...string) *fakeRuntime {
 			_, _ = w.Write([]byte(`{"message":"boom"}`))
 			return
 		}
-		w.WriteHeader(http.StatusOK)
-		if body, ok := f.bodies[tok]; ok {
-			_, _ = w.Write(body)
-		} else {
-			_, _ = w.Write(contentFrame("ok"))
+		body, ok := f.bodies[tok]
+		if !ok {
+			body = contentFrame("ok")
 		}
+		if f.truncated[tok] {
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)+16))
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
 	}))
 	t.Cleanup(f.srv.Close)
 	return f
-}
-
-// exceptionFrame builds a single event-stream frame carrying a service-level
-// exception, mirroring how the backend surfaces an in-stream error after a 200.
-func exceptionFrame(exceptionType, message string) []byte {
-	headers := append(
-		esStringHeader(":message-type", "exception"),
-		esStringHeader(":exception-type", exceptionType)...,
-	)
-	payload := []byte(`{"message":"` + message + `"}`)
-	return esFrame(headers, payload)
-}
-
-// contentFrame builds a single assistantResponseEvent frame with the given text.
-func contentFrame(text string) []byte {
-	headers := append(
-		esStringHeader(":message-type", "event"),
-		esStringHeader(":event-type", "assistantResponseEvent")...,
-	)
-	return esFrame(headers, []byte(`{"content":"`+text+`"}`))
 }
 
 // serverWithPool builds a Server whose KiroClient is routed to the fake runtime,
@@ -171,9 +149,17 @@ func contentFrame(text string) []byte {
 // far-future expiry so accessToken() does not attempt a refresh.
 func serverWithPool(t *testing.T, rt *fakeRuntime, accessTokens ...string) *Server {
 	t.Helper()
+	return serverWithPoolOnArm(t, rt, false, accessTokens...)
+}
+
+// serverWithPoolOnArm is serverWithPool for accounts outside the
+// create_response_api experiment when legacy is set: their model requests
+// take the GenerateAssistantResponse fallback.
+func serverWithPoolOnArm(t *testing.T, rt *fakeRuntime, legacy bool, accessTokens ...string) *Server {
+	t.Helper()
 	target, err := url.Parse(rt.srv.URL)
 	require.NoError(t, err)
-	client := &http.Client{Transport: &rewriteTransport{host: target.Host, scheme: target.Scheme}}
+	client := &http.Client{Transport: &rewriteTransport{host: target.Host, scheme: target.Scheme, legacyArm: legacy}}
 
 	store, err := NewAccountStore(filepath.Join(t.TempDir(), "accounts.json"))
 	require.NoError(t, err)
@@ -195,12 +181,13 @@ func serverWithPool(t *testing.T, rt *fakeRuntime, accessTokens ...string) *Serv
 func TestMessagesMapsLockedUpstreamError(t *testing.T) {
 	runtimeCalls := make(chan struct{}, maxAccountAttempts)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch target := r.Header.Get("X-Amz-Target"); target {
-		case "KiroControlPlaneBearerService.ListAvailableModels":
+		target := requestTarget(r)
+		switch {
+		case target == "KiroControlPlaneBearerService.ListAvailableModels":
 			writeJSON(w, http.StatusOK, map[string]any{
 				"models": []kiroModelInfo{{ModelID: "claude-sonnet-5"}},
 			})
-		case "AmazonCodeWhispererStreamingService.GenerateAssistantResponse":
+		case strings.HasSuffix(r.URL.Path, "/v1/responses"):
 			runtimeCalls <- struct{}{}
 			writeJSON(w, http.StatusLocked, map[string]any{"message": "account locked"})
 		default:
@@ -583,7 +570,7 @@ func TestOpenStreamAllAccountsFail(t *testing.T) {
 func TestOpenStreamFailsOverOnFirstFrameException(t *testing.T) {
 	rt := newFakeRuntime(t)
 	// "bad" returns 200 then immediately errors; "good" returns 200 + content.
-	rt.bodies["Bearer bad"] = exceptionFrame("InternalServerException",
+	rt.bodies["Bearer bad"] = serverErrorFrame(
 		"Encountered an unexpected error when processing the request, please try again.")
 	rt.bodies["Bearer good"] = contentFrame("hi")
 	s := serverWithPool(t, rt, "bad", "good")
@@ -607,7 +594,7 @@ func TestOpenStreamFailsOverOnFirstFrameException(t *testing.T) {
 // on the first frame, the upstream error surfaces instead of a healthy stream.
 func TestOpenStreamAllFirstFrameExceptions(t *testing.T) {
 	rt := newFakeRuntime(t)
-	body := exceptionFrame("InternalServerException", "please try again")
+	body := serverErrorFrame("please try again")
 	rt.bodies["Bearer a"] = body
 	rt.bodies["Bearer b"] = body
 	s := serverWithPool(t, rt, "a", "b")
@@ -616,12 +603,12 @@ func TestOpenStreamAllFirstFrameExceptions(t *testing.T) {
 	require.Error(t, err)
 	he, ok := err.(*kiroHTTPError)
 	require.True(t, ok, "want kiroHTTPError, got %T", err)
-	assert.Equal(t, http.StatusBadGateway, he.Status)
+	assert.Equal(t, http.StatusInternalServerError, he.Status, "the in-stream server error carries its own status")
 }
 
 func TestOpenStreamAllFirstFrameThrottledReturns429(t *testing.T) {
 	rt := newFakeRuntime(t)
-	body := errorEventFrame("throttlingError", "slow down")
+	body := throttleFrame("slow down")
 	rt.bodies["Bearer a"] = body
 	rt.bodies["Bearer b"] = body
 	s := serverWithPool(t, rt, "a", "b")
@@ -676,20 +663,6 @@ func TestOpenStreamRequestErrorDoesNotBurnAccounts(t *testing.T) {
 	assert.Len(t, rt.seen, 1, "a 400 should not try further accounts")
 }
 
-// errorEventFrame builds a normal event-stream error union member.
-func errorEventFrame(kind, message string) []byte {
-	headers := append(
-		esStringHeader(":message-type", "event"),
-		esStringHeader(":event-type", kind)...,
-	)
-	return esFrame(headers, []byte(`{"message":"`+message+`"}`))
-}
-
-// quotaErrorFrame builds a single serviceQuotaExceededError event frame.
-func quotaErrorFrame(message string) []byte {
-	return errorEventFrame("serviceQuotaExceededError", message)
-}
-
 // TestOpenStreamQuotaErrorParksDepleted verifies that a serviceQuotaExceededError
 // arriving as the first frame fails over to a healthy account AND parks the
 // exhausted one as depleted (not the short cooldown), so it is not retried
@@ -735,7 +708,7 @@ func TestOpenStreamLateQuotaErrorParksDepleted(t *testing.T) {
 	ev, err = stream.Recv()
 	require.NoError(t, err)
 	require.Equal(t, evError, ev.Kind)
-	assert.Equal(t, "serviceQuotaExceededError", ev.ErrKind)
+	assert.Equal(t, "ServiceQuotaExceededException", ev.ErrKind)
 	assert.True(t, s.selector.isReactivelyDepleted("acc", runtimeRevision(t, s.accounts, "acc")))
 }
 
@@ -748,9 +721,9 @@ func TestMessagesLateEventPreservesErrorMapping(t *testing.T) {
 		errType string
 	}{
 		{"quota", quotaErrorFrame("credit exhausted"), http.StatusPaymentRequired, "api_error"},
-		{"validation", exceptionFrame("ValidationException", "bad request"), http.StatusBadRequest, "invalid_request_error"},
-		{"throttle", errorEventFrame("throttlingError", "slow down"), http.StatusTooManyRequests, "rate_limit_error"},
-		{"upstream", exceptionFrame("InternalServerException", "failed"), http.StatusBadGateway, "api_error"},
+		{"validation", validationFrame("bad request"), http.StatusBadRequest, "invalid_request_error"},
+		{"throttle", throttleFrame("slow down"), http.StatusTooManyRequests, "rate_limit_error"},
+		{"upstream", serverErrorFrame("failed"), http.StatusBadGateway, "api_error"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -781,8 +754,8 @@ func TestStreamingLateEventPreservesErrorType(t *testing.T) {
 		frame   []byte
 		errType string
 	}{
-		{"validation", exceptionFrame("ValidationException", "bad request"), "invalid_request_error"},
-		{"throttle", errorEventFrame("throttlingError", "slow down"), "rate_limit_error"},
+		{"validation", validationFrame("bad request"), "invalid_request_error"},
+		{"throttle", throttleFrame("slow down"), "rate_limit_error"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -832,7 +805,7 @@ func TestOpenStreamLateQuotaObservedExactlyOnce(t *testing.T) {
 
 func TestOpenStreamLateAccountErrorStartsCooldown(t *testing.T) {
 	rt := newFakeRuntime(t)
-	body := append(contentFrame("hi"), exceptionFrame("InternalServerException", "late failure")...)
+	body := append(contentFrame("hi"), serverErrorFrame("late failure")...)
 	rt.bodies["Bearer acc"] = body
 	s := serverWithPool(t, rt, "acc")
 
@@ -853,8 +826,8 @@ func TestOpenStreamLateAccountErrorStartsCooldown(t *testing.T) {
 
 func TestOpenStreamLateTransportErrorStartsCooldown(t *testing.T) {
 	rt := newFakeRuntime(t)
-	body := append(contentFrame("hi"), []byte{0, 0, 0, 20, 0, 0}...)
-	rt.bodies["Bearer acc"] = body
+	rt.bodies["Bearer acc"] = contentFrame("hi")
+	rt.truncated["Bearer acc"] = true
 	s := serverWithPool(t, rt, "acc")
 
 	stream, err := s.openStream(context.Background(), &kiroRequest{}, nil)
@@ -873,7 +846,7 @@ func TestOpenStreamLateTransportErrorStartsCooldown(t *testing.T) {
 
 func TestOpenStreamLateQuotaUpgradesPriorCooldown(t *testing.T) {
 	rt := newFakeRuntime(t)
-	body := append(contentFrame("hi"), exceptionFrame("InternalServerException", "late failure")...)
+	body := append(contentFrame("hi"), serverErrorFrame("late failure")...)
 	body = append(body, quotaErrorFrame("quota after failure")...)
 	rt.bodies["Bearer acc"] = body
 	s := serverWithPool(t, rt, "acc")
@@ -1376,7 +1349,7 @@ func quotaTestUpstream(t *testing.T,
 			_, _ = w.Write([]byte(`{"message":"usage down"}`))
 			return
 		}
-		if r.Header.Get("X-Amz-Target") == "KiroControlPlaneBearerService.ListAvailableModels" {
+		if requestTarget(r) == "KiroControlPlaneBearerService.ListAvailableModels" {
 			writeJSON(w, http.StatusOK, map[string]any{"models": []kiroModelInfo{{ModelID: "claude-sonnet-5"}}})
 			return
 		}
@@ -1525,7 +1498,7 @@ func TestMessagesSessionRecoversAfterInStreamQuotaError(t *testing.T) {
 		func(w http.ResponseWriter, tok string) {
 			if tok == "Bearer a" {
 				_, _ = w.Write(append(contentFrame("partial"),
-					exceptionFrame("serviceQuotaExceededError", "quota")...))
+					quotaErrorFrame("quota")...))
 				return
 			}
 			_, _ = w.Write(contentFrame("ok"))
@@ -1537,7 +1510,7 @@ func TestMessagesSessionRecoversAfterInStreamQuotaError(t *testing.T) {
 	h := s.Handler()
 	code, body := quotaSend(t, h, "in-stream-quota")
 	require.Equal(t, http.StatusPaymentRequired, code, body)
-	assert.Contains(t, body, "serviceQuotaExceededError")
+	assert.Contains(t, body, "ServiceQuotaExceededException")
 
 	code, body = quotaSend(t, h, "in-stream-quota")
 	require.Equal(t, http.StatusOK, code, body)

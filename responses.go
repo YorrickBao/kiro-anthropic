@@ -832,18 +832,19 @@ func (a *responsesAssembler) complete(inputChars int) error {
 // failed emits the terminal response.failed event. error codes reuse the
 // upstream classification; rate_limit_exceeded and context_length_exceeded
 // are the codes Codex gives retry/fatal semantics to.
-func (a *responsesAssembler) failed(errType, message string) error {
+func (a *responsesAssembler) failed(status int, errType, message string) error {
 	resp := a.responseEnvelope("failed")
 	resp["error"] = map[string]any{
-		"code":    responsesErrorCode(errType, message),
+		"code":    responsesErrorCode(status, errType, message),
 		"message": message,
 	}
 	return a.send("response.failed", map[string]any{"type": "response.failed", "response": resp})
 }
 
 // responsesErrorCode maps the Anthropic-ish error classification carried by
-// mapUpstreamEventError onto Responses error codes.
-func responsesErrorCode(errType, message string) string {
+// mapUpstreamEventError onto Responses error codes. An exhausted quota is
+// recognised by its status: the upstream message need not say so.
+func responsesErrorCode(status int, errType, message string) string {
 	switch errType {
 	case "rate_limit_error":
 		return "rate_limit_exceeded"
@@ -853,6 +854,9 @@ func responsesErrorCode(errType, message string) string {
 		return "authentication_error"
 	case "permission_error":
 		return "permission_error"
+	}
+	if status == http.StatusPaymentRequired {
+		return "insufficient_quota"
 	}
 	lower := strings.ToLower(message)
 	switch {
@@ -874,7 +878,7 @@ func mapUpstreamResponsesError(err error) (int, string) {
 		return http.StatusBadRequest, "invalid_request_error"
 	}
 	status, errType := mapUpstreamError(err)
-	return status, responsesErrorCode(errType, err.Error())
+	return status, responsesErrorCode(status, errType, err.Error())
 }
 
 // consumeResponsesStream drives the shared event loop for both stream and
@@ -894,7 +898,7 @@ func consumeResponsesStream(r *http.Request, asm *responsesAssembler, stream *ki
 			}
 			noteError(r.Context(), "stream read error: "+err.Error())
 			asm.lastError = &responsesStreamError{status: http.StatusBadGateway, code: "api_error", message: "stream read error: " + err.Error()}
-			_ = asm.failed("api_error", "stream read error: "+err.Error())
+			_ = asm.failed(http.StatusBadGateway, "api_error", "stream read error: "+err.Error())
 			return
 		}
 		switch ev.Kind {
@@ -917,8 +921,8 @@ func consumeResponsesStream(r *http.Request, asm *responsesAssembler, stream *ki
 		case evError:
 			status, errType, message := mapUpstreamEventError(ev)
 			noteError(r.Context(), message)
-			asm.lastError = &responsesStreamError{status: status, code: responsesErrorCode(errType, message), message: message}
-			_ = asm.failed(errType, message)
+			asm.lastError = &responsesStreamError{status: status, code: responsesErrorCode(status, errType, message), message: message}
+			_ = asm.failed(status, errType, message)
 			return
 		}
 	}

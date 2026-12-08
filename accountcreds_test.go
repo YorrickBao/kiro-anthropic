@@ -41,7 +41,7 @@ func newFakeControlPlane(t *testing.T) *fakeControlPlane {
 	})
 	// Management endpoint is POST "/" dispatched by X-Amz-Target.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Amz-Target") != "AmazonCodeWhispererService.ListAvailableProfiles" {
+		if requestTarget(r) != "AmazonCodeWhispererService.ListAvailableProfiles" {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}

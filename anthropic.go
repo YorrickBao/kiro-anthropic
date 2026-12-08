@@ -184,6 +184,34 @@ func documentMediaTypeToKiroFormat(mt string) (string, bool) {
 	return "", false
 }
 
+// The document name rules, in the order kiro-cli's engine applies them.
+var (
+	kiroDocExtension  = regexp.MustCompile(`\.[^.]+$`)
+	kiroDocDisallowed = regexp.MustCompile(`[^a-zA-Z0-9\s\-()\[\]]`)
+	kiroDocDashRun    = regexp.MustCompile(`-{2,}`)
+	kiroDocSpaceRun   = regexp.MustCompile(`\s{2,}`)
+)
+
+// kiroDocumentName turns the title of an Anthropic document block into the
+// name the runtime accepts, the way kiro-cli's engine does: the file
+// extension is dropped, every character outside letters, digits, whitespace,
+// hyphen and parentheses/brackets becomes a hyphen, runs collapse, and the
+// result is trimmed to 200 characters ("document" when nothing is left).
+// GenerateAssistantResponse validates the name against exactly these rules;
+// CreateResponse uses it as the stem of the file name.
+func kiroDocumentName(title string) string {
+	name := kiroDocExtension.ReplaceAllString(title, "")
+	name = kiroDocDashRun.ReplaceAllString(kiroDocDisallowed.ReplaceAllString(name, "-"), "-")
+	name = strings.TrimSpace(kiroDocSpaceRun.ReplaceAllString(name, " "))
+	if len(name) > 200 {
+		name = name[:200]
+	}
+	if name == "" {
+		return "document"
+	}
+	return name
+}
+
 // convertDocument maps an Anthropic document block to a kiro-cli-style
 // DocumentBlock. Only base64 sources with a supported media type are handled
 // (Anthropic "text" sources are inlined by re-encoding; url sources are
@@ -196,17 +224,13 @@ func convertDocument(b anthropicContentBlock) (kiroDocument, bool) {
 	if !ok {
 		return kiroDocument{}, false
 	}
-	name := b.Title
-	if name == "" {
-		name = "document"
-	}
 	data := b.Source.Data
 	if strings.EqualFold(b.Source.Type, "text") {
 		// Anthropic text documents carry raw text; the Kiro DocumentBlock
 		// source is always base64 bytes, so re-encode.
 		data = base64.StdEncoding.EncodeToString([]byte(b.Source.Data))
 	}
-	return kiroDocument{Name: name, Format: format, Source: kiroDocumentSource{Bytes: data}}, true
+	return kiroDocument{Name: kiroDocumentName(b.Title), Format: format, Source: kiroDocumentSource{Bytes: data}}, true
 }
 
 // ---------------------------------------------------------------------------
@@ -499,9 +523,9 @@ func compareIntSlices(a, b []int) int {
 // Request translation: Anthropic -> Kiro.
 // ---------------------------------------------------------------------------
 
-// buildKiroRequest converts an Anthropic Messages request into the Kiro
-// GenerateAssistantResponse payload, resolving the model via the static mapModel
-// fallback and assigning a fresh conversation UUID.
+// buildKiroRequest converts an Anthropic Messages request into the
+// transport-neutral Kiro conversation, resolving the model via the static
+// mapModel fallback and assigning a fresh conversation UUID.
 func buildKiroRequest(cfg *Config, areq *anthropicRequest) (*kiroRequest, error) {
 	return buildKiroRequestWithModelAndConversationID(cfg, areq, mapModel(areq.Model), uuid.NewString())
 }
@@ -536,7 +560,7 @@ func buildKiroRequestWithModelAndConversationID(cfg *Config, areq *anthropicRequ
 		current = last
 		history = kmsgs[:len(kmsgs)-1]
 	} else {
-		current = kiroMessage{UserInputMessage: &kiroUserInputMessage{Content: " ", ModelID: modelID, Origin: "AI_EDITOR"}}
+		current = kiroMessage{UserInputMessage: &kiroUserInputMessage{Content: " ", ModelID: modelID, Origin: kiroOrigin}}
 		history = kmsgs
 	}
 
@@ -563,17 +587,17 @@ func buildKiroRequestWithModelAndConversationID(cfg *Config, areq *anthropicRequ
 
 	history = sanitizeHistory(history)
 
-	// The Kiro runtime rejects a top-level systemPrompt field (HTTP 400
-	// "Improperly formed request"), so the Anthropic "system" is injected as a
-	// leading user/assistant turn pair in history instead. The runtime honors
-	// instructions delivered this way while rejecting the dedicated field.
+	// The system prompt is injected as a leading user/assistant turn pair in
+	// history, which is how the official client delivers it on both runtime
+	// operations (GenerateAssistantResponse rejects a top-level systemPrompt
+	// with HTTP 400).
 	if system != "" {
 		preamble := []kiroMessage{
 			{UserInputMessage: &kiroUserInputMessage{
-				Content: system, ModelID: modelID, Origin: "AI_EDITOR",
+				Content: system, ModelID: modelID, Origin: kiroOrigin,
 			}},
 			{AssistantResponseMessage: &kiroAssistantMessage{
-				Content: "Understood. I will follow these instructions for this conversation.",
+				Content: systemAcknowledgement,
 			}},
 		}
 		history = append(preamble, history...)
@@ -590,6 +614,10 @@ func buildKiroRequestWithModelAndConversationID(cfg *Config, areq *anthropicRequ
 		AgentMode:  cfg.AgentMode,
 	}, nil
 }
+
+// systemAcknowledgement is the assistant turn that follows the injected system
+// prompt, worded as the official client words it.
+const systemAcknowledgement = "I will follow these instructions."
 
 // convertMessage maps one Anthropic message to a Kiro message.
 func convertMessage(m anthropicMessage, modelID string) (kiroMessage, error) {
@@ -623,9 +651,8 @@ func convertMessage(m anthropicMessage, modelID string) (kiroMessage, error) {
 					am.ReasoningContent = &kiroReasoningContent{RedactedContent: b.Data}
 				}
 			case "tool_use":
-				// The Kiro runtime requires toolUse.input to be a JSON object;
-				// a null or non-object value is rejected as "Invalid tool use
-				// format". Coerce to {} unless it is already an object.
+				// Tool arguments replay as a JSON object; a null or
+				// non-object value is coerced to {}.
 				am.ToolUses = append(am.ToolUses, kiroToolUse{
 					ToolUseID: b.ID,
 					Name:      shortenToolName(b.Name),
@@ -647,7 +674,7 @@ func convertMessage(m anthropicMessage, modelID string) (kiroMessage, error) {
 	}
 
 	// role == "user" (default)
-	um := &kiroUserInputMessage{ModelID: modelID, Origin: "AI_EDITOR"}
+	um := &kiroUserInputMessage{ModelID: modelID, Origin: kiroOrigin}
 	var text strings.Builder
 	var toolResults []kiroToolResult
 	var images []kiroImage
@@ -690,8 +717,8 @@ func convertMessage(m anthropicMessage, modelID string) (kiroMessage, error) {
 	}
 	if len(toolResults) > 0 {
 		um.UserInputMessageContext = &kiroUserInputMessageContext{ToolResults: toolResults}
-		// A tool-result turn often has no text; CodeWhisperer tolerates empty
-		// content here as long as toolResults are present.
+		// A tool-result turn often has no text; CreateResponse renders it as
+		// the tool outputs alone.
 	}
 	if um.Content == "" && len(toolResults) == 0 && len(images) == 0 && len(documents) == 0 {
 		um.Content = " "
@@ -1241,8 +1268,8 @@ func (a *blockAssembler) setStopReason(kiroStop string) {
 	}
 }
 
-// mapStopReason translates a CodeWhisperer stopReason enum value to the
-// corresponding Anthropic stop_reason. Returns "" for unknown / empty input.
+// mapStopReason translates a Kiro stop reason (END_TURN / TOOL_USE / MAX_TOKENS)
+// to the corresponding Anthropic stop_reason. Returns "" for unknown / empty input.
 func mapStopReason(kiroStop string) string {
 	switch strings.ToUpper(strings.TrimSpace(kiroStop)) {
 	case "END_TURN":

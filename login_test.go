@@ -48,8 +48,9 @@ func newFakeOIDC(t *testing.T) *fakeOIDC {
 		})
 	})
 	// management.<region>.kiro.dev routes — used by resolveProfileArn (POST /)
-	// and fetchAccountEmail (GET /getUsageLimits). rewriteTransport redirects
-	// these to the same fake server.
+	// and fetchAccountIdentity (GetUsageLimits, which rewriteTransport sends
+	// to /getUsageLimits). rewriteTransport redirects these to the same fake
+	// server.
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
@@ -81,12 +82,38 @@ func newTestLoginManager(t *testing.T, fakeURL string) *loginManager {
 
 // rewriteTransport redirects every request to the fake server, preserving the
 // path, so calls to https://oidc.<region>.amazonaws.com/... hit httptest.
+//
+// Two calls are answered here rather than by the fakes, because every
+// server-level test needs the same answer:
+//
+//   - GetFeatureConfiguration comes back as for an account the CreateResponse
+//     experiments are armed for (legacyArm switches to the control arm), so
+//     model requests take the default path without each fake knowing about it.
+//   - GetUsageLimits is given the REST path it had when the fakes were
+//     written, so their /getUsageLimits handlers still match.
 type rewriteTransport struct {
 	host   string
 	scheme string
+	// legacyArm answers GetFeatureConfiguration as for an account outside the
+	// CreateResponse experiment, which keeps its model requests on
+	// GenerateAssistantResponse.
+	legacyArm bool
 }
 
 func (rt *rewriteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	switch requestTarget(req) {
+	case "KiroRuntimeService.GetFeatureConfiguration":
+		body := featureConfigurationBody(!rt.legacyArm)
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Status:        "200 OK",
+			Header:        http.Header{"Content-Type": {"application/x-amz-json-1.0"}},
+			Body:          io.NopCloser(strings.NewReader(body)),
+			ContentLength: int64(len(body)),
+		}, nil
+	case "KiroControlPlaneBearerService.GetUsageLimits":
+		req.URL.Path = "/getUsageLimits"
+	}
 	req.URL.Scheme = rt.scheme
 	req.URL.Host = rt.host
 	return http.DefaultTransport.RoundTrip(req)

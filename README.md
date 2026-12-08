@@ -53,15 +53,15 @@
 - **OpenAI Responses API** `POST /v1/responses`（无状态子集）：Codex CLI 等 Responses 客户端直接接入，支持流式 / 非流式、`function` 工具闭环、图片输入与 effort，详见 [API 端点](#post-v1responses)。
 - **工具调用 / 函数调用**：完整的 `tools` → `tool_use` → `tool_result` 多轮闭环。
 - **图片输入**：`png` / `jpeg` / `gif` / `webp`（已实测可正常识图）。支持 base64，也支持远程 `url`（下载后内联为 base64，带 SSRF 防护、15s 超时与 10MB 上限）。
-- **文档输入**：user 消息中的 `document` 块（base64，`application/pdf` / `text/plain` / `text/markdown` / `text/csv` 等）映射为 Kiro 的 `documents` 字段转发（已实测，模型可正确读取文档内容）；`text` source 自动重编码为 base64；不支持的 media type 留 `[unsupported document omitted]` 提示。
-- **提示缓存**：携带 `cache_control` 断点的消息会在对应 Kiro 消息上附加 `cachePoint`（`{"type":"default"}`）标记，让后端缓存消息前缀（已实测接受）。
+- **文档输入**：user 消息中的 `document` 块（base64，`application/pdf` / `text/plain` / `text/markdown` / `text/csv` 等）会转发给后端：`/v1/responses` 下映射为 `input_file` part（`filename` + data URL），`GenerateAssistantResponse` 下映射为 Kiro 的 `documents` 字段；`text` source 自动重编码为 base64；不支持的 media type 留 `[unsupported document omitted]` 提示。文档名由 `title` 清洗而来（去掉扩展名、其余非法字符换成 `-`），与 kiro-cli 相同。**能否读到内容取决于模型和类型**：不支持的模型，后端要么回 400（`Unsupported file type` / `document_model_not_supported`），要么收下却不交给模型（2026-12-08 实测：`grok-4.7` 能读 PDF；`kimi-k3` 报 400；`glm-5`、`deepseek-3.2` 看不到文件；纯文本 `txt` 连 `grok-4.7` 也读不到）。线形与 kiro-cli 引擎一致，这是后端侧行为。
+- **提示缓存**：`POST /v1/responses` 下前缀缓存由后端自动完成，请求里不需要断点；回退到 `GenerateAssistantResponse` 的账号才会把 `cache_control` 断点翻译成 `cachePoint`（`{"type":"default"}`）。
 - **系统提示词**：`system` 注入为历史首组 user/assistant 消息下发（实测 Kiro runtime 至今仍拒绝顶层 `systemPrompt` 字段，400 "Improperly formed request"）。
 - **推理 effort**：读取请求里的 `output_config.effort` / `reasoning_effort`，**未指定时默认顶格**，并按每个模型的档位自动 clamp。
-- **扩展思考（extended thinking）**：模型的思考过程通过 Anthropic 原生的 `thinking` / `redacted_thinking` 内容块透传（流式下发 `thinking_delta` + `signature_delta`）。多轮对话时思考块连同 `signature` 原样回传给后端；若后端判定签名失效（`THINKING_SIGNATURE_INVALID`），自动剥离推理内容并重试一次。请求侧 `thinking: {type:"disabled"}` 会关闭思考块并把 effort 降到最低档。
-- **最大输出 tokens**：按模型 schema 把调用方的 `max_tokens` 下发给 Kiro。**注意：实测 Kiro 后端不强制执行该上限**，实际输出长度由模型/effort 决定，`stop_reason` 基本不会是 `max_tokens`。该字段仅为协议兼容而发送。
+- **扩展思考（extended thinking）**：模型的思考过程通过 Anthropic 原生的 `thinking` / `redacted_thinking` 内容块透传（流式下发 `thinking_delta` + `signature_delta`）。多轮对话时思考块连同 `signature` 回传给后端（`/v1/responses` 下封装为 reasoning 项的 `encrypted_content` 信封）；若后端判定签名失效（`THINKING_SIGNATURE_INVALID`），自动剥离推理内容并重试一次。请求侧 `thinking: {type:"disabled"}` 会关闭思考块并把 effort 降到最低档。
+- **最大输出 tokens**：**Kiro 后端不强制执行 `max_tokens`**，实际输出长度由模型/effort 决定，`stop_reason` 基本不会是 `max_tokens`。`/v1/responses` 不转发该字段（kiro-cli 自己也不发）；回退通道仍按模型 schema clamp 后下发。
 - **模型能力发现** `GET /v1/models`：返回 `max_input_tokens`、`max_tokens`、`capabilities.effort`（上下文窗口、effort 档位）。
-- **账号池**：无主账号，所有请求按额度状态分层选号；同一 Claude Code session 在可用层内保持账号亲和，无 session 时 round-robin。账号来自管理页 IdC 登录、管理页「导入本机凭据」，两者进同一个池；后台自动刷新令牌保活。池为空时 `/v1/messages` 返回 503。
-- **Claude Code 会话连续性**：有效的 `x-claude-code-session-id` 在当前服务进程内映射为稳定的 Kiro `conversationId`（UUID），模型重建、重试和账号故障转移都复用该 ID；24 小时无活动后自动过期。未传/无效 session 时每个入站请求生成独立 UUID，服务重启不会保留映射。
+- **账号池**：无主账号，所有请求按额度状态分层选号；同一 Claude Code session 在可用层内保持账号亲和，无 session 时 round-robin。账号来自管理页 IdC 登录；后台自动刷新令牌保活。池为空时 `/v1/messages` 返回 503。
+- **Claude Code 会话连续性**：有效的 `x-claude-code-session-id` 在当前服务进程内映射为稳定的 Kiro 会话 ID（UUID），模型重建、重试和账号故障转移都复用该 ID；24 小时无活动后自动过期。未传/无效 session 时每个入站请求生成独立 UUID，服务重启不会保留映射。
 - **令牌自动刷新**：池里每个账号快过期时都用 SSO-OIDC 自动续期并写回；刷新经 singleflight 去重，请求路径与后台保活不会对同一账号重复发起 `CreateToken`。
 - **profileArn 自动解析**：企业/IdC 账号走 `ListAvailableProfiles`，免费/社交登录用内置固定 ARN；结果随账号存储。
 - **出站代理**：所有到 AWS / Kiro 的请求都走代理，默认 `http://127.0.0.1:7890`，可覆盖或关闭。
@@ -153,7 +153,7 @@ auto mode 下 Claude Code 会请求 API 服务端执行安全检查（请求体�
 | `--proxy` | `http://127.0.0.1:7890` | 出站代理；优先级：本参数 > `http(s)_proxy` 环境变量 > 内置默认；`none` 表示直连 |
 | `--accounts-file` | `~/.kiro-anthropic/accounts.json` | 账号池凭据的持久化存储路径 |
 | `--api-key` | 空（开放） | 设置后客户端须用 `x-api-key` 或 `Authorization: Bearer` 携带。绑非回环 `--host` 时为**必填** |
-| `--agent-mode` | `vibe` | Kiro agent 模式 |
+| `--agent-mode` | `vibe` | Kiro agent 模式；账号开通 default-v2 路由实验时，`vibe` 自动发成 `default-v2`（与 kiro-cli 一致） |
 | `--log` | `false` | 开启请求访问日志（输出到 stdout/当前窗口）；默认关闭 |
 | `--log-file` | 空 | 把访问日志写到指定文件（隐含 `--log`）；特殊值 `stdout`/`stderr`/`none` |
 
@@ -225,7 +225,7 @@ http://127.0.0.1:27890/health      # 健康检查
 
 - `HTTPS_PROXY` / `HTTP_PROXY` / `https_proxy` / `http_proxy`：出站代理（被 `--proxy` 覆盖）。
 - `KIRO_DEBUG=1`：把发往 Kiro 的完整请求体打到 stderr，便于排查（不含密钥）。
-- `KIRO_DEBUG_STREAM=1`：把 Kiro 返回的每一帧事件（`:event-type` 与原始 payload）打到 stderr，便于排查思考/工具流。
+- `KIRO_DEBUG_STREAM=1`：把 Kiro 返回的每一帧事件（SSE `data` 行）打到 stderr，便于排查思考/工具流。
 
 ---
 
@@ -253,22 +253,21 @@ http://127.0.0.1:27890/health      # 健康检查
 - 不支持 effort 的模型（如 `claude-sonnet-4.5`、`auto`）不会下发该字段。
 
 ### 最大输出 tokens
-- 调用方的 `max_tokens` 会按模型 schema（`[min, max]`，例如 opus-4.8 为 `[1024, 128000]`）clamp 后下发到 Kiro 的 `additionalModelRequestFields`。
-- **不强制执行**：实测 Kiro 后端忽略该上限——即便下发 `max_tokens=1024`，模型仍会按需输出到自然结束（`stop_reason=end_turn`）。因此不要依赖 `max_tokens` 截断输出，`stop_reason` 也基本不会是 `max_tokens`。
-- 不支持该字段的模型不下发。
+- **不强制执行**：实测 Kiro 后端忽略 `max_tokens` 上限——即便下发 `max_tokens=1024`，模型仍会按需输出到自然结束（`stop_reason=end_turn`）。因此不要依赖 `max_tokens` 截断输出，`stop_reason` 也基本不会是 `max_tokens`。
+- `/v1/responses` 不转发该字段（kiro-cli 的请求里没有它）。回退到 `GenerateAssistantResponse` 的账号按模型 schema（`[min, max]`）clamp 后下发到 `additionalModelRequestFields`；不支持该字段的模型不下发。
 
 ### 扩展思考（extended thinking / reasoning）
-- Kiro 后端以 `reasoningContentEvent` 流式下发思考内容（先 `text` 分片，末尾一帧 `signature`）。本服务将其翻译为 Anthropic 的思考内容块：
+- Kiro 后端流式下发思考内容：`/v1/responses` 先发若干 `response.reasoning_text.delta`，再在 reasoning 项完成时（`response.output_item.done`）带回含 `signature` 的 `encrypted_content` 信封；回退通道 `GenerateAssistantResponse` 则是 `reasoningContentEvent`（先 `text` 分片，末尾一帧 `signature`）。本服务将其翻译为 Anthropic 的思考内容块：
   - 流式：`content_block_start {type:"thinking"}` → 若干 `thinking_delta` → 一个 `signature_delta` → `content_block_stop`，然后才是正文 `text` 块。
   - 非流式：`content` 数组里包含 `{"type":"thinking","thinking":"...","signature":"..."}`。
   - 被后端加密的推理映射为 `redacted_thinking` 块（`data` 字段）。
 - **默认开启**：只要模型产出思考内容就透传（思考块始终排在正文之前）。请求带 `thinking: {"type":"disabled"}` 时不下发思考块，并把 effort 降到该模型最低档；`thinking: {"type":"enabled", "budget_tokens": N}` 按开启处理（`budget_tokens` 会被接收但不映射为 effort 档位，Kiro 用的是 effort 而非 token 预算）。
-- **多轮回传**：客户端把上一轮的 `thinking` / `redacted_thinking` 块（含 `signature`）放进 `messages` 历史时，会原样回传给后端（`assistantResponseMessage.reasoningContent`），以保持思考链连续。若后端返回 `THINKING_SIGNATURE_INVALID`（签名失效，常见于上下文压缩后），会自动剥离历史里的推理内容并重试一次（仅对流开始前的 400 校验错误生效）。
-  - **每个 assistant 轮次仅回传首个思考块**：Kiro 的 `reasoningContent` 是单成员 union，一轮只能携带一个 `reasoningText` 或 `redactedContent`。若某个 assistant 消息里有多个思考块（如交错思考 + 多次工具调用），只回传第一个，其余思考块会被丢弃（其正文 `text` 仍保留）。
+- **多轮回传**：客户端把上一轮的 `thinking` / `redacted_thinking` 块（含 `signature`）放进 `messages` 历史时，会原样回传给后端（`/v1/responses` 下为 reasoning 项，`GenerateAssistantResponse` 下为 `assistantResponseMessage.reasoningContent`），以保持思考链连续。若后端判定签名失效（`THINKING_SIGNATURE_INVALID`，常见于上下文压缩后），会自动剥离历史里的推理内容并重试一次（仅对流开始前的 400 校验错误生效）。
+  - **每个 assistant 轮次仅回传首个思考块**：一轮 assistant 消息只对应一个 reasoning 项（`reasoningText` 或 `redactedContent` 二选一）。若某个 assistant 消息里有多个思考块（如交错思考 + 多次工具调用），只回传第一个，其余思考块会被丢弃（其正文 `text` 仍保留）。
 
 ### 图片
 - 支持 user 消息中的图片：`png` / `jpeg` / `gif` / `webp`。
-- Anthropic 的 `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}` 会映射为 Kiro 的 `images:[{"format":"png","source":{"bytes":"..."}}]`。
+- Anthropic 的 `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}` 在 `/v1/responses` 下映射为 `input_image` part（data URL），在 `GenerateAssistantResponse` 下映射为 Kiro 的 `images:[{"format":"png","source":{"bytes":"..."}}]`。
 - **远程 URL 图片**：`{"type":"image","source":{"type":"url","url":"https://..."}}` 会在翻译前被下载并内联成 base64（Kiro 只接受内联字节）。下载走与其他出站请求相同的代理，并有多重护栏：仅允许 `http`/`https`、拒绝解析到环回/内网/链路本地地址的主机（SSRF 防护）、单张 15s 超时、10MB 上限、按响应 `Content-Type` 校验为上述四种图片类型之一。任一护栏不通过时该图片被跳过（下游留 `[unsupported image omitted]` 提示），不会中断整个请求。
 
 ---
@@ -381,7 +380,7 @@ providers:
 - **图片**：支持 base64 与远程 `url`（URL 会下载后内联，受 SSRF/超时/大小/类型护栏约束，不通过则跳过并留 `[unsupported image omitted]` 提示）；`tool_result` 里的图片不转发。
 - **采样参数**：`temperature` / `top_p` / `top_k` 不透传（Opus 4.7+ 本身也不支持）。
 - **usage 为估算**：返回的 `input_tokens` / `output_tokens` 是基于字符数的粗略估算（非精确计费值）。Kiro 后端只提供上下文占用百分比与 credit 计费，不提供真实 token 计数，故无法返回精确值。
-- **stop_reason**：取自 Kiro 结束帧（`metadataEvent.stopReason`）的权威值（`END_TURN`/`TOOL_USE`/`MAX_TOKENS` 等），映射为 Anthropic 的 `end_turn`/`tool_use`/`max_tokens`。由于后端不强制 `max_tokens`，`max_tokens` 实际极少出现。
+- **stop_reason**：取自 Kiro 结束事件的权威值（`/v1/responses` 的 `response.completed` / `response.incomplete`；回退通道为 `metadataEvent.stopReason`），映射为 Anthropic 的 `end_turn` / `tool_use` / `max_tokens`。由于后端不强制 `max_tokens`，`max_tokens` 实际极少出现。
 - **工具调用标记泄漏**：个别模型（实测 `deepseek-3.2`）偶尔把工具调用的**起始标记**（`<｜DSML｜function_calls`、`<function_calls>`）当普通文本混进正文尾部，而真正的工具调用仍以结构化事件正常返回。本服务会自动剥离正文末尾这类残留标记（含跨帧拆分的情况），工具调用不受影响。仅做尾部标记剥离，不解析泄漏的 XML、不合成工具调用，因此不会误伤正文里合法出现的这类文本。
 
 ---
@@ -389,15 +388,15 @@ providers:
 ## 工作原理
 
 ```
-Anthropic 客户端 ──/v1/messages──────────────►  kiro-anthropic  ──GenerateAssistantResponse──►  runtime.<region>.kiro.dev
-OpenAI 客户端   ──/v1/responses─────────►  (本地 :17890)      (AWS 事件流, 走出站代理)
+Anthropic 客户端 ──/v1/messages──────────────►  kiro-anthropic  ──POST /v1/responses (SSE)──►  runtime.<region>.kiro.dev
+OpenAI 客户端   ──/v1/responses─────────►  (本地 :17890)      (与 kiro-cli 同一条通道, 走出站代理)
    (Claude Code / Codex / omp)
 ```
 
 - 鉴权：所有请求都从**账号池**取账号；池由管理页 IdC 登录填充。每个账号自带 `region` / `profileArn`，后台自动用 SSO-OIDC `CreateToken` 刷新保活。池为空时 `/v1/messages` 返回 **503**（提示去管理页登录）。
 - 会话：有效 `x-claude-code-session-id` 同时驱动账号 rendezvous affinity 和进程内 Kiro `conversationId` UUID 映射；一次入站请求的所有物理发送复用同一个 ID。
-- 推理：向 `https://runtime.<region>.kiro.dev` 发送 `AmazonCodeWhispererStreamingService.GenerateAssistantResponse`，解析其 `vnd.amazon.eventstream` 响应，再翻译回 Anthropic 的 SSE / JSON；`<region>` 取自被选中账号自身的记录。
-- 模型与 profile：通过 `https://management.<region>.kiro.dev` 的 `ListAvailableModels` / `ListAvailableProfiles` 获取。
+- 推理：`GetFeatureConfiguration` 里 `create_response_api` 已生效的账号走 `POST https://runtime.<region>.kiro.dev/v1/responses`（`CreateResponse`，与 kiro-cli 相同的请求，SSE 事件流），其余账号回退到 `KiroRuntimeService.GenerateAssistantResponse`（AWS 事件流）——与 kiro-cli 自己的分流规则一致，开关查询失败时也回退。结果再翻译回 Anthropic 的 SSE / JSON；`<region>` 取自被选中账号自身的记录。
+- 模型与 profile：通过 `https://management.<region>.kiro.dev` 的 `ListAvailableModels` / `ListAvailableProfiles` / `GetUsageLimits` 获取。
 
 ---
 
@@ -409,32 +408,47 @@ OpenAI 客户端   ──/v1/responses─────────►  (本地 :1
 |---|---|---|
 | 2026-09-01 | **2.20.1**（Homebrew cask `kiro-cli`） | 首次系统性对齐 |
 | 2026-09-16 | **2.21.4**（`/Applications/Kiro CLI.app`） | UA 模板逐字未变（`KAS/` 空、无 `os/` 段），仅版本号对齐；2.21.4 新增的 `clientCacheConfig` / `InvokeMCP` / `x-amzn-kiro-profile-arn` / 社交刷新端点（`prod.<region>.auth.desktop.kiro.dev/refreshToken`）本版均未采用 |
+| 2026-12-07 | **3.8.2**（Homebrew cask，引擎 KAS 0.66.145） | 首次用 mitmproxy 抓真实请求并全面切换：推理改走 `POST /v1/responses`（`CreateResponse`），按账号的 `GetFeatureConfiguration` 自动分流，未开通的账号回退 `GenerateAssistantResponse`；身份面按请求类别分三组逐字对齐（见下表）；请求体 `origin` 改为 `KIRO_CLI`；SSO-OIDC 改发 Rust SDK 的 UA 与请求头，`clientName` 改为 `Kiro CLI`；模型请求、控制面与 SSO-OIDC 一律 HTTP/1.1 |
 
-对齐方式：从 kiro-cli 二进制提取 smithy 客户端模型（`strings` 即可，Rust 编译保留了 wire 字段名），核对以下要点；版本升级后建议重跑一遍：
+对齐方式：身份面以 **mitmproxy 抓真实请求**为准（kiro-cli 遵循 `HTTPS_PROXY`；让 Node 侧用 `NODE_EXTRA_CA_CERTS`、Rust 侧用 `SSL_CERT_FILE` 信任抓包 CA 即可解密），线协议从二进制提取：smithy 客户端模型用 `strings` 即可（Rust 编译保留了 wire 字段名）；引擎 JS 以 zstd 帧内嵌（扫描魔数 `28 b5 2f fd` 后 `zstd -dc`），`CreateResponse` 的请求体拼装与 SSE 事件转换（`buildCreateResponseRequest` / `toResponsesInputMessages` / `buildDocumentParts` 及流事件的 switch）都在其中。核对以下要点；版本升级后建议重跑一遍：
 
 ### 客户端身份面清单（改动必须逐一核对，缺一不可）
 
 客户端身份不是一个字符串，而是**一组必须互相自洽的表面**。本项目曾因只改了其中一个面、且用了未经发点验证的字符串而错了一版（详见下方教训）：
 
-| 身份面 | 当前值（2.21.4） | 代码位置 |
+| 身份面 | 当前值（3.8.2，2026-12-07 抓包） | 代码位置 |
 |---|---|---|
-| `User-Agent` | `KiroCLI/<版本>[-<账号指纹>] KAS/ md/appVersion-<版本> app/AmazonQ-For-CLI` | `kiroheaders.go` `kiroUserAgent` |
-| `X-Amz-User-Agent` | `KiroCLI/<版本>`（bare，无指纹） | `kiroheaders.go` `kiroAmzUserAgent` |
-| IdC `RegisterClient.clientName` | `KiroCLI` | `login.go` |
-| `X-Amzn-Kiro-Agent-Mode` | `vibe` | `kiroheaders.go` `applyKiroHeaders` |
+| 模型请求 `POST /v1/responses` 的 `User-Agent` | `KiroCLI/3.8.2 KAS/0.66.145 os/<平台> md/appVersion-3.8.2 app/AmazonQ-For-CLI acp-client/kiro-cli-non-interactive`。`<平台>` 为 `macos` / `linux` / `windows`；交互式启动是 `os/darwin` 和 `acp-client/kiro-cli` | `kiroheaders.go` `kiroUserAgent` |
+| 模型请求其余头 | `Content-Type: application/json`、`x-amzn-kiro-origin: KIRO_CLI`、`x-amzn-codewhisperer-optout: true`、`x-amzn-kiro-profile: <profileArn>`、`Authorization`、`x-amzn-kiro-attempt: 1;max=3`、`x-amzn-kiro-fallback: 0;max=0`；HTTP/1.1 + `Connection: close`，无 `Accept-Encoding`，无任何 SDK 头 | `kiroheaders.go` `applyKiroModelHeaders` |
+| 控制面与回退通道（JS SDK） | `User-Agent: aws-sdk-js/1.0.0 ua/2.1 os/<os>#<内核版本> lang/js md/nodejs#22.23.4 api/<service>#1.0.0 m/N,E <app>`、`x-amz-user-agent: aws-sdk-js/1.0.0 <app>`、`amz-sdk-invocation-id`、`amz-sdk-request: attempt=1; max=N`。控制面 `<service>` 为 `kirocontrolplanebearer`，回退通道为 `kiroruntime`（其 `<app>` 各段用 `-` 连接）。不带 `x-amzn-codewhisperer-optout` | `kiroheaders.go` `kiroSDKClient` / `applyKiroSDKHeaders` |
+| 回退通道的 `x-amzn-kiro-agent-mode` | body 里的 `agentMode` 同时以该头发送（kiro-cli 的 SDK 绑定如此，2026-12-07 实测接受）。模型请求没有这个头 | `kiro.go` `sendGenerateAssistantResponse` |
+| 协议版本 | 模型请求、控制面与 SSO-OIDC 走 HTTP/1.1（抓包所见）。回退通道 `GenerateAssistantResponse` 是有意的偏离：走 HTTP/2 并在静默 30s 后发 PING——该通道后端不发保活帧，HTTP/1.1 下长时间的静默会被中间代理/网关在响应中途重置（`/v1/responses` 自带 keep-alive 事件，无此问题）；kiro-cli v3 本身不使用这个操作 | `httpclient.go` `newHTTPClient` / `newLegacyHTTPClient` |
+| SSO-OIDC（Rust SDK） | `User-Agent` 与 `x-amz-user-agent` 均为 `aws-sdk-rust/1.6.0 ua/2.1 api/ssooidc/1.100.0 os/<平台> lang/rust/1.94.1 m/E,N app/AmazonQ-For-CLI`；另有 `accept: */*`、`accept-encoding: gzip`、`amz-sdk-request: attempt=1; max=3`、`amz-sdk-invocation-id` | `kiroheaders.go` `kiroOIDCUserAgent` / `applyKiroOIDCHeaders`，`login.go` `postOIDC` |
+| `origin` | 请求体里一律 `KIRO_CLI` | `kiroheaders.go` `kiroOrigin` |
+| IdC `RegisterClient` | `clientName: "Kiro CLI"`；scopes 为 kiro-cli 注册的三项（`completions` / `analysis` / `conversations`） | `login.go` |
+
+与 kiro-cli 仍有意的差别：
+
+- 请求头顺序，以及 `Host` / `Content-Length` / `Connection` 的大小写由 net/http 决定（Node、Rust 客户端各不相同）；JS SDK 那组请求的 `User-Agent` 首字母大写（Node 发小写），否则 net/http 会再补一个自己的默认 UA。
+- `GetUsageLimits` 的 body 多带 `isEmailRequired: true`（kiro-cli 不发），管理页靠它按邮箱列出账号。
+- `RegisterClient` 走的是管理页的 authorization_code + PKCE（回环回调），所以带 `grantTypes` / `redirectUris` / `issuerUrl`；kiro-cli 3.8.2 的 PKCE 注册体没能抓到（它的登录走托管 auth portal），上表的 `clientName` 与 scopes 取自同一二进制的设备码注册。
+- `kiro:agent_continuation_id` 按会话与当前 run 确定性推导（kiro-cli 为随机值），重试可复现。
+- `tool_result` 的 `is_error` 在 `/v1/responses` 下表示为 `Error: ` 文本前缀（该接口的工具结果没有状态字段）。
 
 ### 教训（2026-09-01，v0.24.0 曾写错）
 
-1. **二进制里提取到字符串 ≠ 确认了它的用途**。`kiro-cli/2.20.1` 这个字符串属于 MCP oauth 工具模块，不是后端请求的 UA 构造点；真正的模板是 `KiroCLI/… KAS/ md/appVersion-… app/AmazonQ-For-CLI`。**必须沿着调用点（邻近的模块路径字符串、header 构造函数）确认发点**，而不是取"第一个长得像的"。
+1. **二进制里提取到字符串 ≠ 确认了它的用途**。`kiro-cli/2.20.1` 这个字符串属于 MCP oauth 工具模块，不是后端请求的 UA 构造点；真正的模板是 `KiroCLI/… KAS/ md/appVersion-… app/AmazonQ-For-CLI`（2.x 的形态，3.8.2 起见上表）。**必须沿着调用点（邻近的模块路径字符串、header 构造函数）确认发点**，而不是取"第一个长得像的"。
 2. **身份各面必须同一批改、一起验**。UA 改成 kiro-cli 而 SSO `clientName` 仍报 "Kiro IDE"，两个表面互相矛盾，比任何一个单独错误都更显眼。
-3. **"实测能用"只证明没被拒，不证明伪装成立**。后端对身份面通常宽松；对齐的目标是日志里不可分辨，这只能靠逐字比对发点，不能靠 200 响应。
-4. 版本升级时的最小动作：重新 `strings` 提取，逐条 diff 上表四个面的值 + UA 模板整体，再跑一次 README 记录的实测清单。
+3. **"实测能用"只证明没被拒，不证明伪装成立**。后端多半不会拒绝一个陌生的身份面——它只是悄悄给你另一套配置（见第 5 条）。对齐的目标是日志里不可分辨，这只能靠逐字比对发点，不能靠 200 响应。
+4. 版本升级时的最小动作：用 mitmproxy 重抓一次真实请求，逐条 diff 上表各面的值 + UA 模板整体，再跑一次 README 记录的实测清单。
+5. **后端确实按客户端身份下发实验**（2026-12-07 实测）。同一个 `GetFeatureConfiguration` 请求，只因为多带了一个 `User-Agent: Go-http-client/1.1`（net/http 没找到规范大小写的 UA 时会自己补一个），返回的配置就从 19 项缩成 4 项，`create_response_api` 整个消失。身份面对不对，看的不是请求有没有被拒，而是拿到的实验配置一不一样。
 
 ### 协议面核对清单
 
-- **运行时**：`runtime.<region>.kiro.dev` + `X-Amz-Target: AmazonCodeWhispererStreamingService.GenerateAssistantResponse`；请求成员 `conversationState` / `profileArn` / `agentMode` / `additionalModelRequestFields`（顶层 `systemPrompt` 至 2.20.1 仍被后端 400 拒绝，实测于 2026-09-01）。
-- **userInputMessage 成员**：`content` / `modelId` / `origin` / `userInputMessageContext` / `images` / `documents` / `cachePoint`（2026-09-01 实测 `documents` 与 `cachePoint:{"type":"default"}` 均被接受）。
-- **控制面**：`management.<region>.kiro.dev` 的 `ListAvailableModels`（target 名 `KiroControlPlaneBearerService.*` 与 `AmazonCodeWhispererService.*` 均被接受，2026-09-01 实测；响应含顶层 `defaultModel`，**真实线形为对象 `{"modelId":"auto"}`**，解析兼容裸字符串；并可能携带 `nextToken` 分页——本服务已实现跟随，上限 8 页）、`ListAvailableProfiles`、`GET /getUsageLimits`（CREDIT 条目新增 `bonuses` / `addOnMetadata` 成员，宽松解析：形状意外时置空而不是让整个额度解码失败）。
+- **运行时（默认通道）**：`runtime.<region>.kiro.dev/v1/responses`（`CreateResponse`，JSON 请求 + SSE 响应，2026-12-07 抓包，形状见 `create_response.go`）。body 成员 `model` / `input` / `tools` / `stream` / `origin` / `profileArn` / `metadata`（`kiro:agent_mode`、`kiro:mode_identifier`、`kiro:conversation_id`（`sess_` 前缀）、`kiro:root_conversation_id`、`kiro:agent_continuation_id`）/ `reasoning.effort`；事件 `response.output_text.delta`、`response.reasoning_text.delta`、`response.output_item.added|done`（`function_call` / `reasoning`）、`response.function_call_arguments.delta|done`、`response.completed|incomplete`、`error` / `response.failed`，以 `data: [DONE]` 收尾。
+- **分流开关**：`KiroRuntimeService.GetFeatureConfiguration`，`configuration` 的键是 `sha256("kiro-feature-config-key-salt-3e9b1d7a" + 实验名)`；`create_response_api` 的值为 `create_response` 即走默认通道（引擎同时看 `create_response_api_auxiliary`，本服务不区分主/辅请求）。同一响应里 `vibe_to_default_v2_routing_enabled` 为 true 时，默认模式的请求标 `default-v2`（`kiro:agent_mode` / `kiro:mode_identifier`），否则用 `--agent-mode` 的值。
+- **运行时（回退通道）**：`runtime.<region>.kiro.dev` + `X-Amz-Target: KiroRuntimeService.GenerateAssistantResponse`；请求成员 `conversationState` / `profileArn` / `additionalModelRequestFields` / `agentMode`，`userInputMessage` 成员 `content` / `modelId` / `origin` / `userInputMessageContext` / `images` / `documents` / `cachePoint`（2026-12-07 实测接受）。
+- **控制面**：`management.<region>.kiro.dev` 的 AWS JSON 操作 `KiroControlPlaneBearerService.ListAvailableModels` / `GetUsageLimits` 与 `AmazonCodeWhispererService.ListAvailableProfiles`（2026-12-07 实测）。`ListAvailableModels` 响应含顶层 `defaultModel`，**真实线形为对象 `{"modelId":"auto"}`**，解析兼容裸字符串；并可能携带 `nextToken` 分页——本服务已实现跟随，上限 8 页。`GetUsageLimits` 的 CREDIT 条目带 `bonuses` / `addOnMetadata` 成员，宽松解析：形状意外时置空而不是让整个额度解码失败。
 - **已知差异**：模型目录按**出口**个性化——同一账号经代理与直连拿到的列表可能不同（无 Claude → 有 Claude），排查"模型缺失"问题时先确认出口路径。
 
 注意：模型列表按账号/出口实时变化，代码中不注入任何静态模型；`fallbackModels` 仅在账号池完全无法获取列表时兜底 `/v1/models`。
@@ -461,12 +475,13 @@ VERSION=1.0.0 ./build.sh   # 打版本号进二进制
 
 ```
 main.go          CLI 入口（cobra）、参数、代理解析、启动
-httpclient.go    出站 HTTP 客户端（代理感知）
-token.go         令牌文件类型/解析（供导入用）
+httpclient.go    出站 HTTP 客户端（代理感知；默认 HTTP/1.1，回退通道 HTTP/2 + PING 保活）
+kiroheaders.go   客户端身份：kiro-cli 3.8.2 的 UA 与请求头，按请求类别分三组
 selector.go      额度分层选号、round-robin / session rendezvous affinity、lease 复核
 conversation_registry.go  Claude Code session → conversation UUID 内存映射与 TTL 清理
-eventstream.go   AWS vnd.amazon.eventstream 解码（基于 smithy-go）
-kiro.go          Kiro 运行时客户端、请求/响应类型、模型列表、账号额度（getUsageLimits）
+eventstream.go   AWS vnd.amazon.eventstream 解码（基于 smithy-go），回退通道使用
+kiro.go          Kiro 客户端：按账号分流、回退通道（GenerateAssistantResponse）、模型列表、账号额度（GetUsageLimits）
+create_response.go  默认通道 CreateResponse（POST /v1/responses）：请求体、SSE 解码、错误分类、账号开关（GetFeatureConfiguration）
 anthropic.go     Anthropic 类型、模型映射、请求翻译、SSE 组装
 server.go        HTTP 服务与各端点、结构化访问日志（slog）
 admin.go         管理页（仅本机）：路由、回环 + Host 校验、账号卡片/额度/模型聚合 JSON、登录/账号端点

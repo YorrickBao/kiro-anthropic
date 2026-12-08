@@ -887,7 +887,8 @@ func TestIsAccountDepleted(t *testing.T) {
 	assert.False(t, isAccountDepleted(assertAnError{}))
 	assert.True(t, isAccountDepleted(&kiroHTTPError{Status: http.StatusPaymentRequired}))
 	assert.True(t, isAccountDepleted(&kiroHTTPError{Status: http.StatusLocked}))
-	assert.True(t, isAccountDepleted(&kiroHTTPError{Kind: "serviceQuotaExceededError"}))
+	assert.True(t, isAccountDepleted(&kiroHTTPError{Status: http.StatusTooManyRequests, Kind: "ServiceQuotaExceededException"}),
+		"an error mapped to the quota exception is depletion whatever its status")
 	assert.False(t, isAccountDepleted(&kiroHTTPError{Status: http.StatusTooManyRequests}))
 }
 

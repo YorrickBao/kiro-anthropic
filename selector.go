@@ -22,16 +22,16 @@ import (
 // kiroCredentials supplies the bearer token, region and profileArn for one
 // Kiro call, and can refresh its token on a 401/403.
 type kiroCredentials interface {
+	// accountID is the stable id of the account in the store. Per-account
+	// state that outlives a token (the cached runtime configuration) is
+	// keyed by it.
+	accountID() string
 	// accessToken returns a currently-valid bearer token, refreshing if needed.
 	accessToken(ctx context.Context) (string, error)
 	// apiRegion is the region hosting the Kiro runtime/management endpoints.
 	apiRegion() string
 	// profileArn resolves the CodeWhisperer profileArn for the request.
 	profileArn(ctx context.Context) (string, error)
-	// machineID returns a stable per-account fingerprint for the User-Agent,
-	// so pooled accounts look like distinct Kiro IDE installs rather than one
-	// host running many sessions. Empty means "no fingerprint".
-	machineID() string
 	// refresh unconditionally refreshes the token (used to recover from 401/403).
 	refresh(ctx context.Context) error
 }
@@ -48,16 +48,14 @@ type accountCreds struct {
 	acct       StoredAccount
 }
 
+func (c *accountCreds) accountID() string { return c.id }
+
 func (c *accountCreds) apiRegion() string {
 	if c.acct.Region != "" {
 		return c.acct.Region
 	}
 	return "us-east-1"
 }
-
-// machineID returns a stable fingerprint for this account, embedded in the
-// User-Agent so each pooled account looks like its own Kiro IDE install.
-func (c *accountCreds) machineID() string { return machineIDFor(c.id) }
 
 func (c *accountCreds) profileArn(ctx context.Context) (string, error) {
 	if c.acct.ProfileArn != "" {
@@ -855,10 +853,11 @@ func isAccountFailure(err error) bool {
 }
 
 // isAccountDepleted reports whether err signals the account is out of credit:
-// HTTP 402 (payment required) or 423 (locked/suspended), or an in-stream
-// serviceQuotaExceededError event (surfaced via the error's Kind). Such errors
-// park the account in the depleted map until reset_at/fallback rather than the
-// short cooldown, so it is not retried every 60s. It is a strict subset of
+// HTTP 402 (payment required) or 423 (locked/suspended), or an error the
+// runtime maps to ServiceQuotaExceededException (surfaced via the error's
+// Kind, e.g. a 429 whose type is insufficient_quota). Such errors park the
+// account in the depleted map until reset_at/fallback rather than the short
+// cooldown, so it is not retried every 60s. It is a strict subset of
 // isAccountFailure; a 429 throttle stays on the short cooldown.
 func isAccountDepleted(err error) bool {
 	if err == nil {

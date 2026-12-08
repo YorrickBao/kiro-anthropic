@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -36,35 +35,29 @@ func newScriptedPromptRuntime(t *testing.T, respond func(int, *kiroRequest, *htt
 	}}
 	scripted.fake.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Serve the model list without consuming a scripted call; the test's
-		// respond() is only concerned with GenerateAssistantResponse sends.
+		// respond() is only concerned with model sends.
 		// Opus carries a schema so effort/max_tokens fields are exercised; the
 		// bare sonnet matches the other models these tests request.
-		if r.Header.Get("X-Amz-Target") == "KiroControlPlaneBearerService.ListAvailableModels" {
+		if requestTarget(r) == "KiroControlPlaneBearerService.ListAvailableModels" {
 			out, _ := json.Marshal(map[string]any{"models": []kiroModelInfo{testOpusModel(), {ModelID: "claude-sonnet-4.5"}}})
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write(out)
 			return
 		}
-		body, err := io.ReadAll(r.Body)
+		request, err := decodeModelRequest(r)
 		if err != nil {
-			t.Errorf("read request body: %v", err)
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		var request kiroRequest
-		if err := json.Unmarshal(body, &request); err != nil {
 			t.Errorf("decode Kiro request: %v", err)
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
 
 		scripted.mu.Lock()
-		scripted.requests = append(scripted.requests, request)
+		scripted.requests = append(scripted.requests, *request)
 		scripted.tokens = append(scripted.tokens, r.Header.Get("Authorization"))
 		call := len(scripted.requests)
 		scripted.mu.Unlock()
 
-		reply := respond(call, &request, r)
+		reply := respond(call, request, r)
 		w.WriteHeader(reply.status)
 		if len(reply.body) > 0 {
 			_, _ = w.Write(reply.body)
@@ -85,20 +78,12 @@ func (s *scriptedPromptRuntime) snapshot() ([]kiroRequest, []string) {
 func promptTooLongReply() scriptedRuntimeReply {
 	return scriptedRuntimeReply{
 		status: http.StatusBadRequest,
-		body:   []byte(`{"message":"prompt exceeds context","reason":"PROMPT_TOO_LONG"}`),
+		body:   []byte(promptTooLongBody()),
 	}
 }
 
 func successfulStreamReply() scriptedRuntimeReply {
 	return scriptedRuntimeReply{status: http.StatusOK, body: contentFrame("ok")}
-}
-
-func promptTooLongFrame() []byte {
-	headers := append(
-		esStringHeader(":message-type", "exception"),
-		esStringHeader(":exception-type", "ValidationException")...,
-	)
-	return esFrame(headers, []byte(`{"message":"prompt exceeds context","reason":"PROMPT_TOO_LONG"}`))
 }
 
 func requestWithPlainTurns(turns int) *anthropicRequest {
@@ -181,9 +166,10 @@ func TestOpenStreamPromptTooLongRebuildKeepsAccountModel(t *testing.T) {
 	for i, r := range requests {
 		assert.Equal(t, "claude-opus-4.8", r.ConversationState.CurrentMessage.UserInputMessage.ModelID,
 			"send %d must keep the per-account resolved modelId", i)
-		// JSON round-trip makes numbers float64.
-		assert.Equal(t, float64(4096), r.AdditionalModelRequestFields["max_tokens"],
-			"send %d must keep the clamped max_tokens after rebuild", i)
+		// The per-model reasoning effort survives the rebuild; CreateResponse
+		// carries it as reasoning.effort.
+		effort, _ := r.AdditionalModelRequestFields["reasoning"].(map[string]any)
+		assert.Equal(t, "max", effort["effort"], "send %d must keep the clamped effort after rebuild", i)
 	}
 }
 
@@ -424,22 +410,6 @@ func TestOpenStreamCancellationDuringPromptRetryDoesNotBurnAccounts(t *testing.T
 	}
 	s.selector.mu.Unlock()
 	assert.Zero(t, cooldowns, "client cancellation must not cool down healthy accounts")
-}
-
-func thinkingSignatureExceptionFrame() []byte {
-	headers := append(
-		esStringHeader(":message-type", "exception"),
-		esStringHeader(":exception-type", "ValidationException")...,
-	)
-	return esFrame(headers, []byte(`{"message":"stale signature","reason":"THINKING_SIGNATURE_INVALID"}`))
-}
-
-func genericValidationExceptionFrame() []byte {
-	headers := append(
-		esStringHeader(":message-type", "exception"),
-		esStringHeader(":exception-type", "ValidationException")...,
-	)
-	return esFrame(headers, []byte(`{"message":"bad request","reason":"OTHER_ERROR"}`))
 }
 
 func reasoningRequest() *anthropicRequest {

@@ -6,7 +6,7 @@
 
 `kiro-anthropic` 是一个本地 HTTP 服务，把 Kiro（Amazon Q Developer / CodeWhisperer）账号通过 **Anthropic Messages API** 协议暴露出来，使任何 Anthropic 兼容客户端都能调用 Kiro 的 Claude 模型。纯 Go 项目（见 `go.mod`，无 Node 依赖）。
 
-主要源码：`main.go`（入口/CLI，cobra）、`server.go`（HTTP 服务）、`anthropic.go`（Anthropic 协议）、`kiro.go`（Kiro 后端，含账号额度 getUsageLimits）、`token.go`（鉴权/令牌）、`eventstream.go`（流式，基于 smithy-go）、`admin.go` + `admin.html`（仅本机的管理页：账号/额度/模型）、`listen.go`（端口占用自增）、`upgrade.go`（GitHub Release 自更新）、`httpclient.go`、`util.go`，各文件有对应的 `*_test.go`。
+主要源码：`main.go`（入口/CLI，cobra）、`server.go`（HTTP 服务）、`anthropic.go`（Anthropic 协议）、`kiro.go`（Kiro 客户端：按账号开关分流、回退通道 GenerateAssistantResponse、账号额度 GetUsageLimits）、`create_response.go`（默认通道 CreateResponse：`POST /v1/responses` 的请求体、SSE 解码、错误分类、账号开关 GetFeatureConfiguration）、`kiroheaders.go`（客户端身份：kiro-cli 的 UA 与请求头，改动必须对照 README「与 kiro-cli 版本对齐」）、`eventstream.go`（回退通道的事件流解码，基于 smithy-go）、`admin.go` + `admin.html`（仅本机的管理页：账号/额度/模型）、`listen.go`（端口占用自增）、`upgrade.go`（GitHub Release 自更新）、`httpclient.go`、`util.go`，各文件有对应的 `*_test.go`。
 
 ## 构建与测试
 
@@ -51,7 +51,7 @@ GitHub Actions（`.github/workflows/release.yml`）会：跑 `build.sh` → 用 
 ```
 
 - **type**：`feat` `fix` `perf` `refactor` `docs` `test` `build` `ci` `chore` `style` `revert`
-- **scope**（可选）：按模块，如 `anthropic` `kiro` `server` `token` `eventstream` `ci`
+- **scope**（可选）：按模块，如 `anthropic` `kiro` `server` `headers` `login` `ci`
 - **subject**：祈使句、现在时、小写开头、结尾不加句号，尽量 ≤ 50 字符
 - **破坏性变更**：type 后加 `!`（如 `feat!:`），或在页脚写 `BREAKING CHANGE: 说明`
 - 一次 commit 只做一件事，粒度别太大

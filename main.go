@@ -309,7 +309,8 @@ func runServe(cfg *Config) error {
 		fmt.Printf("  auth      : x-api-key required\n")
 	}
 	fmt.Printf("  effort    : per request, default max (output_config.effort / reasoning_effort)\n")
-	fmt.Printf("  max-tokens: passed through to Kiro (backend does not enforce it)\n")
+	fmt.Printf("  model wire: POST /v1/responses like kiro-cli 3.8.2 (GenerateAssistantResponse only where the backend has not armed it)\n")
+	fmt.Printf("  max-tokens: not forwarded (backend does not enforce it)\n")
 	fmt.Printf("  log       : %s\n", logNote)
 	fmt.Println("  ready. press Ctrl+C to stop.")
 

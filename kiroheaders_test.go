@@ -2,105 +2,131 @@ package main
 
 import (
 	"net/http"
-	"regexp"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestKiroUserAgent(t *testing.T) {
-	t.Run("with machine id", func(t *testing.T) {
-		ua := kiroUserAgent("deadbeef")
-		want := "KiroCLI/" + kiroCLIVersion + "-deadbeef KAS/ md/appVersion-" + kiroCLIVersion + " app/AmazonQ-For-CLI"
-		if ua != want {
-			t.Errorf("ua = %q, want %q", ua, want)
-		}
-	})
-	t.Run("without machine id", func(t *testing.T) {
-		ua := kiroUserAgent("")
-		want := "KiroCLI/" + kiroCLIVersion + " KAS/ md/appVersion-" + kiroCLIVersion + " app/AmazonQ-For-CLI"
-		if ua != want {
-			t.Errorf("ua = %q, want %q", ua, want)
-		}
-	})
-	t.Run("never leaks kiro-anthropic", func(t *testing.T) {
-		ua := kiroUserAgent("x")
-		if strings.Contains(ua, "kiro-anthropic") {
-			t.Errorf("ua must not leak the kiro-anthropic marker: %q", ua)
-		}
-	})
+	// Exact template observed on the wire for kiro-cli 3.8.2's model requests.
+	want := "KiroCLI/" + kiroCLIVersion + " KAS/" + kasVersion +
+		" os/" + kiroUAPlatform() +
+		" md/appVersion-" + kiroCLIVersion +
+		" app/AmazonQ-For-CLI acp-client/kiro-cli-non-interactive"
+	assert.Equal(t, want, kiroUserAgent())
 }
 
-func TestKiroAmzUserAgent(t *testing.T) {
-	got := kiroAmzUserAgent("abc")
-	if got != "KiroCLI/"+kiroCLIVersion {
-		t.Errorf("unexpected x-amz-user-agent: %q", got)
+func TestKiroSDKOS(t *testing.T) {
+	got := kiroSDKOS()
+	switch runtime.GOOS {
+	case "darwin":
+		assert.True(t, strings.HasPrefix(got, "darwin#"), got)
+	case "linux":
+		assert.True(t, strings.HasPrefix(got, "linux#"), got)
+	case "windows":
+		assert.True(t, strings.HasPrefix(got, "win32#"), got)
+	}
+	if kiroOSRelease() != "" {
+		assert.True(t, strings.Contains(got, "#"), "a known release is appended: %q", got)
 	}
 }
 
-func TestMachineIDFor(t *testing.T) {
-	t.Run("stable for same account", func(t *testing.T) {
-		a := machineIDFor("acct-1")
-		b := machineIDFor("acct-1")
-		if a == "" {
-			t.Fatal("machineID should be non-empty for a non-empty account id")
-		}
-		if a != b {
-			t.Errorf("machineID not stable: %q vs %q", a, b)
-		}
-	})
-	t.Run("distinct across accounts", func(t *testing.T) {
-		if machineIDFor("acct-1") == machineIDFor("acct-2") {
-			t.Error("machineID should differ across accounts")
-		}
-	})
-	t.Run("empty input yields empty output", func(t *testing.T) {
-		if machineIDFor("") != "" {
-			t.Errorf("machineIDFor(\"\") should be empty, got %q", machineIDFor(""))
-		}
-	})
+func TestKiroSDKUserAgent(t *testing.T) {
+	// Templates observed on the wire for kiro-cli 3.8.2's JavaScript SDK calls.
+	sdk := "aws-sdk-js/1.0.0 ua/2.1 os/" + kiroSDKOS() +
+		" lang/js md/nodejs#" + kiroNodeVersion + " api/"
+	segments := kiroAppSegments()
+
+	assert.Equal(t, sdk+"kirocontrolplanebearer#1.0.0 m/N,E "+strings.Join(segments, " "),
+		kiroSDKControlPlane.userAgent())
+	assert.Equal(t, sdk+"kiroruntime#1.0.0 m/N,E "+strings.Join(segments[:5], "-")+" "+segments[5],
+		kiroSDKRuntime.userAgent())
 }
 
-func TestApplyKiroHeaders(t *testing.T) {
+func TestKiroOIDCUserAgent(t *testing.T) {
+	// Exact header observed on the wire for kiro-cli 3.8.2's SSO-OIDC calls.
+	want := "aws-sdk-rust/1.6.0 ua/2.1 api/ssooidc/1.100.0 os/" + kiroUAPlatform() +
+		" lang/rust/1.94.1 m/E,N app/AmazonQ-For-CLI"
+	assert.Equal(t, want, kiroOIDCUserAgent())
+}
+
+func TestApplyKiroModelHeaders(t *testing.T) {
+	req, err := http.NewRequest(http.MethodPost, "https://runtime.us-east-1.kiro.dev/v1/responses", nil)
+	require.NoError(t, err)
+	applyKiroModelHeaders(req, "tok-123", "arn:x")
+
+	// Exactly the headers the real request carries, down to the wire casing.
+	assert.Equal(t, http.Header{
+		"Content-Type":                {"application/json"},
+		"x-amzn-kiro-origin":          {"KIRO_CLI"},
+		"x-amzn-codewhisperer-optout": {"true"},
+		"x-amzn-kiro-profile":         {"arn:x"},
+		"Authorization":               {"Bearer tok-123"},
+		"User-Agent":                  {kiroUserAgent()},
+		"x-amzn-kiro-attempt":         {"1;max=3"},
+		"x-amzn-kiro-fallback":        {"0;max=0"},
+	}, req.Header)
+	assert.True(t, req.Close, "the Node client does not reuse the connection")
+}
+
+func TestApplyKiroModelHeadersOmitsEmptyProfileAndToken(t *testing.T) {
+	req, err := http.NewRequest(http.MethodPost, "https://runtime.us-east-1.kiro.dev/v1/responses", nil)
+	require.NoError(t, err)
+	applyKiroModelHeaders(req, "", "")
+
+	assert.NotContains(t, req.Header, "x-amzn-kiro-profile")
+	assert.NotContains(t, req.Header, "Authorization")
+	assert.Contains(t, req.Header, "x-amzn-kiro-origin")
+}
+
+func TestApplyKiroSDKHeaders(t *testing.T) {
+	req, err := http.NewRequest(http.MethodPost, "https://management.us-east-1.kiro.dev/", nil)
+	require.NoError(t, err)
+	applyKiroSDKHeaders(req, kiroSDKControlPlane, "tok-123", 3)
+
+	// No content-collection optout here: only the model request carries it.
+	assert.Equal(t, http.Header{
+		"User-Agent":            {kiroSDKControlPlane.userAgent()},
+		"x-amz-user-agent":      {"aws-sdk-js/1.0.0 " + strings.Join(kiroAppSegments(), " ")},
+		"amz-sdk-invocation-id": {requestHeader(req, "amz-sdk-invocation-id")},
+		"amz-sdk-request":       {"attempt=1; max=3"},
+		"Authorization":         {"Bearer tok-123"},
+	}, req.Header)
+	assert.NoError(t, uuid.Validate(requestHeader(req, "amz-sdk-invocation-id")))
+	assert.True(t, req.Close, "the Node client does not reuse the connection")
+}
+
+func TestApplyKiroSDKHeadersRuntimeSpelling(t *testing.T) {
 	req, err := http.NewRequest(http.MethodPost, "https://runtime.us-east-1.kiro.dev/", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	applyKiroHeaders(req, "tok-123", "fp-abc")
+	require.NoError(t, err)
+	applyKiroSDKHeaders(req, kiroSDKRuntime, "", 1)
 
-	checks := map[string]string{
-		"User-Agent":             "KiroCLI/",
-		"X-Amz-User-Agent":       "KiroCLI/",
-		"X-Amzn-Kiro-Agent-Mode": "vibe",
-		"Amz-Sdk-Invocation-Id":  "",
-		"Amz-Sdk-Request":        "attempt=1; max=3",
-		"Authorization":          "Bearer tok-123",
-	}
-	for h, wantSub := range checks {
-		got := req.Header.Get(h)
-		if got == "" {
-			t.Errorf("header %q not set", h)
-			continue
-		}
-		if wantSub != "" && !strings.Contains(got, wantSub) {
-			t.Errorf("header %q = %q, want substring %q", h, got, wantSub)
-		}
-	}
-	// invocation id must be a uuid
-	if matched, _ := regexp.MatchString(`^[0-9a-f-]{36}$`, req.Header.Get("Amz-Sdk-Invocation-Id")); !matched {
-		t.Errorf("Amz-Sdk-Invocation-Id not a uuid: %q", req.Header.Get("Amz-Sdk-Invocation-Id"))
-	}
+	segments := kiroAppSegments()
+	assert.Equal(t, "aws-sdk-js/1.0.0 "+strings.Join(segments[:5], "-")+" "+segments[5], requestHeader(req, "x-amz-user-agent"))
+	assert.Equal(t, "attempt=1; max=1", requestHeader(req, "amz-sdk-request"))
+	assert.NotContains(t, req.Header, "Authorization")
 }
 
-func TestApplyKiroHeadersEmptyTokenOmitsAuth(t *testing.T) {
-	req, err := http.NewRequest(http.MethodPost, "https://oidc.us-east-1.amazonaws.com/client/register", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	applyKiroHeaders(req, "", "")
-	if auth := req.Header.Get("Authorization"); auth != "" {
-		t.Errorf("empty token must not set Authorization, got %q", auth)
-	}
-	if ua := req.Header.Get("User-Agent"); !strings.Contains(ua, "KiroCLI/") {
-		t.Errorf("UA still impersonates without token: %q", ua)
-	}
+func TestApplyKiroOIDCHeaders(t *testing.T) {
+	req, err := http.NewRequest(http.MethodPost, "https://oidc.us-east-1.amazonaws.com/token", nil)
+	require.NoError(t, err)
+	applyKiroOIDCHeaders(req)
+
+	// Exactly the headers the real request carries, down to the wire casing
+	// where net/http does not manage the name.
+	assert.Equal(t, http.Header{
+		"User-Agent":            {kiroOIDCUserAgent()},
+		"x-amz-user-agent":      {kiroOIDCUserAgent()},
+		"amz-sdk-request":       {"attempt=1; max=3"},
+		"amz-sdk-invocation-id": {requestHeader(req, "amz-sdk-invocation-id")},
+		"accept":                {"*/*"},
+		"Accept-Encoding":       {"gzip"},
+		"content-type":          {"application/json"},
+	}, req.Header)
+	assert.NoError(t, uuid.Validate(requestHeader(req, "amz-sdk-invocation-id")))
+	assert.False(t, req.Close, "the Rust client keeps its connections")
 }

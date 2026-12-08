@@ -1329,8 +1329,8 @@ const maxPreSendLeaseRefreshes = 8
 const maxPromptTooLongRetries = 5
 
 // errNoAccount is returned when the account pool is empty. It maps to a 503 so
-// the caller knows to sign in or import one via the admin page.
-var errNoAccount = fmt.Errorf("no account available; sign in or import one via the admin page")
+// the caller knows to sign in via the admin page.
+var errNoAccount = fmt.Errorf("no account available; sign in via the admin page")
 
 var errAccountPoolDepleted = &kiroHTTPError{
 	Status: http.StatusPaymentRequired,
@@ -1613,7 +1613,7 @@ dispatch:
 					stream.setReceiveObserver(func(ev *kiroEvent, recvErr error) {
 						if recvErr != nil {
 							// Normal completion and caller cancellation say nothing about
-							// account health. Other decoder/transport failures do.
+							// account health. Other read/transport failures do.
 							if errors.Is(recvErr, io.EOF) || ctx.Err() != nil ||
 								errors.Is(recvErr, context.Canceled) || errors.Is(recvErr, context.DeadlineExceeded) {
 								return
@@ -1702,23 +1702,28 @@ dispatch:
 	return nil, lastErr
 }
 
-// firstFrameFailure scans buffered protocol-only frames before committing the
+// firstFrameFailure scans buffered protocol-only events before committing the
 // response. Visible content proves the stream is healthy. An exception,
 // transport failure, or clean EOF before visible content is a pre-stream
 // failure and can safely fail over. The scan stops after a short fixed budget;
-// Recv then takes ownership of any decoder read still in progress.
+// Recv then takes ownership of any read still in progress.
 func kiroEventFailure(ev *kiroEvent) error {
 	if ev == nil || ev.Kind != evError {
 		return nil
 	}
-	status := http.StatusBadGateway
-	switch normalizeKiroEventKind(ev.ErrKind) {
-	case "validationexception":
-		status = http.StatusBadRequest
-	case "throttlingerror", "throttlingexception":
-		status = http.StatusTooManyRequests
-	case "servicequotaexceedederror", "servicequotaexceededexception":
-		status = http.StatusPaymentRequired // 402 – credit exhausted
+	// CreateResponse errors carry the status of the exception they map to.
+	// GenerateAssistantResponse exceptions only carry their type.
+	status := ev.ErrStatus
+	if status == 0 {
+		status = http.StatusBadGateway
+		switch normalizeKiroEventKind(ev.ErrKind) {
+		case "validationexception":
+			status = http.StatusBadRequest
+		case "throttlingerror", "throttlingexception":
+			status = http.StatusTooManyRequests
+		case "servicequotaexceedederror", "servicequotaexceededexception":
+			status = http.StatusPaymentRequired // 402 – credit exhausted
+		}
 	}
 	return &kiroHTTPError{
 		Status: status, Body: upstreamEventError(ev), ReasonCode: ev.ErrReason, Kind: ev.ErrKind,
@@ -1760,12 +1765,22 @@ func withReasoningRetry(kreq *kiroRequest, send func(*kiroRequest) (*kiroStream,
 	return nil, err
 }
 
-// isPromptTooLongError reports an exact machine-coded context-size rejection.
-// Text matching is intentionally avoided so unrelated validation errors cannot
-// silently discard conversation history.
+// isPromptTooLongError reports an exact machine-coded context-size rejection:
+// PROMPT_TOO_LONG, or the context-length code the runtime answers with (as
+// 400 or 413). Text matching is intentionally avoided so unrelated validation
+// errors cannot silently discard conversation history.
 func isPromptTooLongError(err error) bool {
 	he, ok := err.(*kiroHTTPError)
-	return ok && he.Status == http.StatusBadRequest && he.reason() == "PROMPT_TOO_LONG"
+	if !ok {
+		return false
+	}
+	switch he.reason() {
+	case "PROMPT_TOO_LONG":
+		return he.Status == http.StatusBadRequest
+	case "CONTENT_LENGTH_EXCEEDS_THRESHOLD":
+		return he.Status == http.StatusBadRequest || he.Status == http.StatusRequestEntityTooLarge
+	}
+	return false
 }
 
 // isThinkingSignatureError reports whether err is a request-validation failure
@@ -1775,7 +1790,7 @@ func isThinkingSignatureError(err error) bool {
 	if !ok || he.Status != http.StatusBadRequest {
 		return false
 	}
-	if he.reason() == "THINKING_SIGNATURE_INVALID" {
+	if he.reason() == "THINKING_SIGNATURE_INVALID" || he.reason() == "invalid_encrypted_content" {
 		return true
 	}
 	// Fallback when the machine reason is absent: sniff the message text.
@@ -1784,16 +1799,21 @@ func isThinkingSignatureError(err error) bool {
 }
 
 // isInvalidModelError reports whether the runtime rejected the request because
-// the modelId is not served (by this account/region). Unlike other 400s this is
-// recoverable: the cached model list may be stale, so the caller invalidates it
-// and fails over to another account that serves the model.
+// the modelId is not served (by this account/region): a 400 INVALID_MODEL_ID
+// or the 404 an unknown model gets. Unlike other request errors this is
+// recoverable: the cached model list may be stale, so the caller invalidates
+// it and fails over to another account that serves the model.
 func isInvalidModelError(err error) bool {
 	he, ok := err.(*kiroHTTPError)
-	if !ok || he.Status != http.StatusBadRequest {
+	if !ok {
 		return false
 	}
+	rejected := he.Status == http.StatusBadRequest || he.Status == http.StatusNotFound
 	if he.reason() == "INVALID_MODEL_ID" {
-		return true
+		return rejected
+	}
+	if !rejected {
+		return false
 	}
 	// Text fallback only when the machine reason is absent. Require the specific
 	// phrase so an unrelated 400 that merely says "invalid model …" isn't
@@ -2036,6 +2056,10 @@ func mapUpstreamError(err error) (int, string) {
 			return http.StatusForbidden, "permission_error"
 		case http.StatusTooManyRequests:
 			return http.StatusTooManyRequests, "rate_limit_error"
+		case http.StatusRequestEntityTooLarge, http.StatusNotFound:
+			// A context overflow or an unknown model is a problem with the request
+			// itself once every account has been tried.
+			return http.StatusBadRequest, "invalid_request_error"
 		case http.StatusBadRequest:
 			return http.StatusBadRequest, "invalid_request_error"
 		case http.StatusPaymentRequired: // 402 – credit exhausted

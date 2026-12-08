@@ -1,87 +1,193 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
+	"runtime"
+	"strconv"
+	"strings"
 
 	"github.com/google/uuid"
 )
 
 // ---------------------------------------------------------------------------
-// kiro-cli-style request headers.
+// Client identity.
 //
-// The official kiro-cli (Rust) is the reference client for the Kiro backend;
-// every request it sends carries a plain "kiro-cli/<version>" User-Agent plus
-// the AWS SDK internal headers (x-amz-user-agent, amz-sdk-invocation-id,
-// amz-sdk-request). Sending our own "kiro-anthropic/<version>" UA instead
-// makes the traffic trivially distinguishable from a real client in
-// server-side logs, which is an avoidable risk on a backend that is known to
-// key off the user-agent header (see the AWS blog on Q Developer user-agent
-// markers and CloudTrail). The helpers below reproduce the official CLI's
-// wire signature so our requests blend in.
+// The official kiro-cli (3.8.2, engine KAS 0.66.145) is the reference client
+// for the Kiro backend. The values below reproduce what it puts on the wire,
+// captured with mitmproxy on 2026-12-07. kiro-cli talks to the backend through
+// three HTTP stacks, each with its own identification, and every request this
+// service sends belongs to exactly one of them:
 //
-// kiroCLIVersion tracks the kiro-cli release train; bump it when the real CLI
-// moves far enough ahead that an old version stands out. Alignment history and
-// the re-alignment checklist live in README "与 kiro-cli 版本对齐".
+//  1. Model requests (POST /v1/responses), sent by the engine with fetch: a
+//     bare User-Agent and none of the AWS SDK headers.
+//  2. AWS SDK for JavaScript calls (control plane and runtime service): a
+//     versioned SDK User-Agent plus the amz-sdk-* tracing headers.
+//  3. SSO-OIDC calls (RegisterClient / CreateToken), sent by kiro-cli's Rust
+//     half through the AWS SDK for Rust.
+//
+// Header names keep the casing the capturing stack used. Header order and the
+// transport-managed names (Host, Content-Length) are net/http's. Alignment
+// history and the re-alignment checklist live in README "与 kiro-cli 版本对齐".
 // ---------------------------------------------------------------------------
 
-const kiroCLIVersion = "2.21.4"
+const (
+	// kiroCLIVersion tracks the kiro-cli release train; bump it together with
+	// kasVersion and the versions in kiroOIDCUserAgent when the real CLI moves
+	// far enough ahead that an old version stands out.
+	kiroCLIVersion = "3.8.2"
+	// kasVersion is the version of the agent engine (KAS) that sends the model
+	// requests: the version half of the "KAS/" User-Agent segment.
+	kasVersion = "0.66.145"
+	// kiroNodeVersion is the Node.js runtime kiro-cli ships with: the
+	// "md/nodejs#" segment of the SDK user agents.
+	kiroNodeVersion = "22.23.4"
+	// kiroOrigin is the client origin kiro-cli stamps on its requests.
+	kiroOrigin = "KIRO_CLI"
+)
 
-// kiroUABase renders the official kiro-cli User-Agent template:
-//
-//	KiroCLI/<version> KAS/ md/appVersion-<version> app/AmazonQ-For-CLI
-//
-// (extracted from the kiro-cli 2.21.4 binary; the KAS segment ships empty,
-// and the os/<platform> variant seen in 2.21.4 belongs to the v3 KAS child
-// process, not the v1 wire client).
-// machineID, when non-empty, is appended as a per-installation fingerprint so
-// an account pool does not look like N sessions on a single anonymous host.
-func kiroUABase(machineID string) string {
-	ua := "KiroCLI/" + kiroCLIVersion
-	if machineID != "" {
-		ua += "-" + machineID
+// kiroUAPlatform names the host platform the way kiro-cli's user agents do.
+// macos is the captured macOS value; the other names follow the same spelling
+// (linux, windows).
+func kiroUAPlatform() string {
+	if runtime.GOOS == "darwin" {
+		return "macos"
 	}
-	return ua + " KAS/ md/appVersion-" + kiroCLIVersion + " app/AmazonQ-For-CLI"
+	return runtime.GOOS
 }
 
-// kiroUserAgent returns the User-Agent the official kiro-cli sends.
-func kiroUserAgent(machineID string) string {
-	return kiroUABase(machineID)
+// kiroAppSegments is the kiro-cli part shared by every User-Agent, in wire
+// order.
+func kiroAppSegments() []string {
+	return []string{
+		"KiroCLI/" + kiroCLIVersion,
+		"KAS/" + kasVersion,
+		"os/" + kiroUAPlatform(),
+		"md/appVersion-" + kiroCLIVersion,
+		"app/AmazonQ-For-CLI",
+		"acp-client/kiro-cli-non-interactive",
+	}
 }
 
-// kiroAmzUserAgent returns the x-amz-user-agent value the official kiro-cli
-// sends: the bare CLI marker without the per-installation fingerprint.
-func kiroAmzUserAgent(string) string {
-	return "KiroCLI/" + kiroCLIVersion
+// kiroUserAgent returns the User-Agent of kiro-cli's model requests. The
+// variant is the non-interactive launch, which is what a headless service
+// corresponds to; the interactive TUI differs only in the platform spelling
+// (os/darwin) and the acp-client/kiro-cli segment.
+func kiroUserAgent() string {
+	return strings.Join(kiroAppSegments(), " ")
 }
 
-// applyKiroHeaders stamps a request with the full set of headers the official
-// kiro-cli sends to the AWS/Kiro backend. Content-Type, X-Amz-Target and the
-// like are left to the caller since they vary per operation; this only sets
-// the identification + auth headers that are common to every backend call.
+// kiroSDKClient names one of kiro-cli's AWS SDK for JavaScript clients. The
+// two clients spell the application part of their User-Agent differently and
+// report different SDK service ids.
+type kiroSDKClient int
+
+const (
+	// kiroSDKControlPlane is the client behind ListAvailableModels,
+	// GetUsageLimits and the other control-plane operations.
+	kiroSDKControlPlane kiroSDKClient = iota
+	// kiroSDKRuntime is the client behind KiroRuntimeService operations
+	// (GetFeatureConfiguration, GenerateAssistantResponse).
+	kiroSDKRuntime
+)
+
+// appUA returns the kiro-cli application part of the client's User-Agent.
+func (c kiroSDKClient) appUA() string {
+	segments := kiroAppSegments()
+	if c == kiroSDKRuntime {
+		// The runtime client joins everything up to the acp-client token
+		// with hyphens.
+		return strings.Join(segments[:5], "-") + " " + segments[5]
+	}
+	return strings.Join(segments, " ")
+}
+
+// userAgent returns the client's User-Agent.
+func (c kiroSDKClient) userAgent() string {
+	service := "kirocontrolplanebearer"
+	if c == kiroSDKRuntime {
+		service = "kiroruntime"
+	}
+	return "aws-sdk-js/1.0.0 ua/2.1 os/" + kiroSDKOS() +
+		" lang/js md/nodejs#" + kiroNodeVersion +
+		" api/" + service + "#1.0.0 m/N,E " + c.appUA()
+}
+
+// kiroSDKOS returns the os/<platform>#<release> segment of the SDK user
+// agents, as Node's os.platform() and os.release() report it.
+func kiroSDKOS() string {
+	platform := runtime.GOOS
+	if platform == "windows" {
+		platform = "win32"
+	}
+	if release := kiroOSRelease(); release != "" {
+		return platform + "#" + release
+	}
+	return platform
+}
+
+// applyKiroSDKHeaders stamps a request as coming from one of kiro-cli's
+// AWS SDK for JavaScript clients and, when token is non-empty, authenticates
+// it. Content-Type, X-Amz-Target and the body are left to the caller since
+// they vary per operation.
 //
-// token may be empty for unauthenticated calls (none currently, but kept for
-// symmetry); machineID should come from machineIDFor(accountID).
-func applyKiroHeaders(req *http.Request, token, machineID string) {
-	req.Header.Set("User-Agent", kiroUserAgent(machineID))
-	req.Header.Set("X-Amz-User-Agent", kiroAmzUserAgent(machineID))
-	req.Header.Set("X-Amzn-Kiro-Agent-Mode", "vibe")
-	req.Header.Set("Amz-Sdk-Invocation-Id", uuid.NewString())
-	req.Header.Set("Amz-Sdk-Request", "attempt=1; max=3")
+// net/http looks User-Agent up by its canonical name and adds its own default
+// when it does not find one, so that header is spelled canonically even
+// though the Node client sends it lowercase.
+func applyKiroSDKHeaders(req *http.Request, client kiroSDKClient, token string, maxAttempts int) {
+	h := req.Header
+	h["User-Agent"] = []string{client.userAgent()}
+	h["x-amz-user-agent"] = []string{"aws-sdk-js/1.0.0 " + client.appUA()}
+	h["amz-sdk-invocation-id"] = []string{uuid.NewString()}
+	h["amz-sdk-request"] = []string{"attempt=1; max=" + strconv.Itoa(maxAttempts)}
 	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+		h["Authorization"] = []string{"Bearer " + token}
 	}
+	// The Node client opens a fresh connection per request.
+	req.Close = true
 }
 
-// machineIDFor returns a stable per-account machine fingerprint. Real Kiro
-// installs each report their own device id; giving every pooled account a
-// distinct, deterministic id avoids the "one host, many accounts" pattern
-// while keeping the same id across restarts for the same account.
-func machineIDFor(accountID string) string {
-	if accountID == "" {
-		return ""
+// applyKiroModelHeaders stamps a model request (POST /v1/responses) the way
+// the engine's fetch does, and authenticates it when token is non-empty.
+// profileArn goes into the x-amzn-kiro-profile header when non-empty.
+// Content-Type and the body are left to the caller.
+func applyKiroModelHeaders(req *http.Request, token, profileArn string) {
+	h := req.Header
+	h["Content-Type"] = []string{"application/json"}
+	h["x-amzn-kiro-origin"] = []string{kiroOrigin}
+	h["x-amzn-codewhisperer-optout"] = []string{"true"}
+	if profileArn != "" {
+		h["x-amzn-kiro-profile"] = []string{profileArn}
 	}
-	sum := sha256.Sum256([]byte("kiro-device:" + accountID))
-	return hex.EncodeToString(sum[:])
+	if token != "" {
+		h["Authorization"] = []string{"Bearer " + token}
+	}
+	h["User-Agent"] = []string{kiroUserAgent()}
+	h["x-amzn-kiro-attempt"] = []string{"1;max=3"}
+	h["x-amzn-kiro-fallback"] = []string{"0;max=0"}
+	req.Close = true
+}
+
+// kiroOIDCUserAgent returns the User-Agent kiro-cli's Rust half sends with its
+// SSO-OIDC calls.
+func kiroOIDCUserAgent() string {
+	return "aws-sdk-rust/1.6.0 ua/2.1 api/ssooidc/1.100.0 os/" + kiroUAPlatform() +
+		" lang/rust/1.94.1 m/E,N app/AmazonQ-For-CLI"
+}
+
+// applyKiroOIDCHeaders stamps an SSO-OIDC request the way the AWS SDK for Rust
+// does. The body is JSON for every OIDC operation this service sends, and the
+// request asks for gzip, which leaves any decompression to the caller (see
+// postOIDCOnce).
+func applyKiroOIDCHeaders(req *http.Request) {
+	ua := kiroOIDCUserAgent()
+	h := req.Header
+	// User-Agent and Accept-Encoding are looked up by their canonical names
+	// by net/http, which would otherwise add defaults of its own beside them.
+	h["User-Agent"] = []string{ua}
+	h["x-amz-user-agent"] = []string{ua}
+	h["amz-sdk-request"] = []string{"attempt=1; max=3"}
+	h["amz-sdk-invocation-id"] = []string{uuid.NewString()}
+	h["accept"] = []string{"*/*"}
+	h["Accept-Encoding"] = []string{"gzip"}
+	h["content-type"] = []string{"application/json"}
 }

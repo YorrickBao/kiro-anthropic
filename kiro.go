@@ -8,15 +8,16 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 )
 
 // ---------------------------------------------------------------------------
-// Kiro / CodeWhisperer streaming wire types (GenerateAssistantResponse).
-// Field names and nesting come from Kiro's bundled client.
+// Conversation wire types. The field names come from the GenerateAssistantResponse model in
+// Kiro's bundled client; the same request is the transport-neutral form the
+// CreateResponse body is built from.
 // ---------------------------------------------------------------------------
 
 type kiroRequest struct {
@@ -97,6 +98,17 @@ type kiroAssistantMessage struct {
 	CachePoint       *kiroCachePoint       `json:"cachePoint,omitempty"`
 }
 
+// kiroCachePoint is a CodeWhisperer prompt-caching breakpoint. Placing one on
+// a message marks the prefix up to it as a cache checkpoint, mirroring
+// Anthropic's cache_control. Live-verified against runtime.us-east-1.kiro.dev
+// (2026-09): {"type":"default"} is accepted and the stream completes. Only
+// GenerateAssistantResponse carries it; CreateResponse has no breakpoints
+// because the runtime caches prefixes on its own there, and kiro-cli's engine
+// sends none either way.
+type kiroCachePoint struct {
+	Type string `json:"type"` // "default"
+}
+
 // kiroReasoningContent is the CodeWhisperer ReasoningContent union carried on an
 // assistant turn in history. Exactly one member is set: reasoningText for normal
 // extended thinking (text + signature), or redactedContent for encrypted
@@ -130,14 +142,6 @@ type kiroDocumentSource struct {
 	Bytes string `json:"bytes"` // base64-encoded document bytes
 }
 
-// kiroCachePoint is a CodeWhisperer prompt-caching breakpoint. Placing one on
-// a message marks the prefix up to it as a cache checkpoint, mirroring
-// Anthropic's cache_control. Live-verified against runtime.us-east-1.kiro.dev
-// (2026-09): {"type":"default"} is accepted and the stream completes.
-type kiroCachePoint struct {
-	Type string `json:"type"` // "default"
-}
-
 // ---------------------------------------------------------------------------
 // Parsed streaming events (protocol-agnostic view for the translation layer).
 // ---------------------------------------------------------------------------
@@ -167,26 +171,49 @@ type kiroEvent struct {
 	ToolInput string // evToolUse (partial JSON chunk)
 	ToolStop  bool   // evToolUse (final chunk for this tool use)
 
-	StopReason string // evMetadata (CodeWhisperer stopReason, e.g. END_TURN / TOOL_USE / MAX_TOKENS)
+	StopReason string // evMetadata (Kiro stop reason, e.g. END_TURN / TOOL_USE / MAX_TOKENS)
 
 	ErrKind   string // evError
 	ErrMsg    string // evError
-	ErrReason string // evError (CodeWhisperer ValidationException reason code, e.g. THINKING_SIGNATURE_INVALID)
+	ErrReason string // evError (reason code of the failure, e.g. THINKING_SIGNATURE_INVALID)
+	ErrStatus int    // evError (HTTP status of the exception the failure maps to; 0 when only the kind is known)
 }
 
 // ---------------------------------------------------------------------------
 // Client
 // ---------------------------------------------------------------------------
 
-// KiroClient sends GenerateAssistantResponse calls to the Kiro runtime and
-// exposes the response as a stream of parsed events. It is account-agnostic:
-// every call takes a kiroCredentials for the account it should act as.
+// KiroClient talks to the Kiro runtime and control plane. It is
+// account-agnostic: every call takes a kiroCredentials for the account it
+// should act as. Model requests take the account's CreateResponse path when
+// the runtime has that experiment armed for it, and GenerateAssistantResponse
+// otherwise.
 type KiroClient struct {
 	client *http.Client
+	// legacy sends GenerateAssistantResponse. See newLegacyHTTPClient.
+	legacy *http.Client
+
+	capsMu sync.Mutex
+	caps   map[string]*capabilityEntry
 }
 
 func NewKiroClient(client *http.Client) *KiroClient {
-	return &KiroClient{client: client}
+	c := &KiroClient{client: client, caps: map[string]*capabilityEntry{}}
+	// kiro-cli's Node side offers no content encoding, and net/http adds
+	// Accept-Encoding: gzip unless compression is off. A caller's custom
+	// RoundTripper is used as is.
+	if tr, ok := client.Transport.(*http.Transport); ok && !tr.DisableCompression {
+		noCompression := tr.Clone()
+		noCompression.DisableCompression = true
+		c.client = &http.Client{
+			Transport:     noCompression,
+			CheckRedirect: client.CheckRedirect,
+			Jar:           client.Jar,
+			Timeout:       client.Timeout,
+		}
+	}
+	c.legacy = newLegacyHTTPClient(c.client)
+	return c
 }
 
 func (c *KiroClient) runtimeEndpoint(region string) string {
@@ -196,6 +223,44 @@ func (c *KiroClient) runtimeEndpoint(region string) string {
 	return fmt.Sprintf("https://runtime.%s.kiro.dev/", region)
 }
 
+// managementEndpoint returns the control-plane root URL for a region.
+func (c *KiroClient) managementEndpoint(region string) string {
+	if region == "" {
+		region = "us-east-1"
+	}
+	return fmt.Sprintf("https://management.%s.kiro.dev/", region)
+}
+
+// postAWSJSON issues one AWS JSON 1.0 operation against a kiro.dev endpoint
+// with the identity of kiro-cli's JavaScript SDK. A 2xx response is decoded
+// into out (unless nil); anything else is returned as a *kiroHTTPError.
+func (c *KiroClient) postAWSJSON(ctx context.Context, client kiroSDKClient, endpoint, target string, maxAttempts int, token string, body, out any) error {
+	payload, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header["Content-Type"] = []string{"application/x-amz-json-1.0"}
+	req.Header["x-amz-target"] = []string{target}
+	applyKiroSDKHeaders(req, client, token, maxAttempts)
+
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return responsesHTTPError(resp.StatusCode, readSnippet(resp.Body))
+	}
+	if out == nil {
+		return nil
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(out)
+}
+
 type streamRecvResult struct {
 	ev  *kiroEvent
 	err error
@@ -203,12 +268,11 @@ type streamRecvResult struct {
 
 // kiroStream is an open streaming response.
 type kiroStream struct {
-	resp *http.Response
-	dec  *eventStreamDecoder
+	src eventSource
 
 	// Priming can buffer multiple protocol-only events. If its short pre-commit
 	// budget expires during a read, Recv takes ownership of pendingRead before it
-	// touches the decoder, so there is never more than one concurrent decoder read.
+	// touches the source, so there is never more than one concurrent read.
 	primed      []streamRecvResult
 	pendingRead <-chan streamRecvResult
 
@@ -217,6 +281,45 @@ type kiroStream struct {
 	// receiveObserver sees every result exactly once when Recv delivers it;
 	// pre-commit inspection itself never invokes the observer.
 	receiveObserver func(*kiroEvent, error)
+}
+
+// eventSource yields the parsed events of one open upstream stream.
+type eventSource interface {
+	// Next returns the next event, or io.EOF when the stream ends.
+	Next() (*kiroEvent, error)
+	// Close releases the stream's resources.
+	Close() error
+}
+
+// awsEventSource reads the AWS event stream of a GenerateAssistantResponse
+// response through smithy-go, which owns the framing, CRC validation and
+// header decoding.
+type awsEventSource struct {
+	resp *http.Response
+	dec  *eventStreamDecoder
+}
+
+func newAWSEventSource(resp *http.Response) *awsEventSource {
+	return &awsEventSource{resp: resp, dec: newEventStreamDecoder(resp.Body)}
+}
+
+func (s *awsEventSource) Next() (*kiroEvent, error) {
+	msg, err := s.dec.Next()
+	if err != nil {
+		return nil, err // io.EOF passes through cleanly at end of stream
+	}
+	if os.Getenv("KIRO_DEBUG_STREAM") != "" {
+		fmt.Fprintf(os.Stderr, "[kiro-stream] :message-type=%s :event-type=%s :exception-type=%s payload=%s\n",
+			msg.messageType(), msg.eventType(), msg.exceptionType(), msg.payload)
+	}
+	return parseKiroMessage(msg), nil
+}
+
+func (s *awsEventSource) Close() error {
+	if s.resp != nil && s.resp.Body != nil {
+		return s.resp.Body.Close()
+	}
+	return nil
 }
 
 // runtimeSendBlockedError reports that the dispatch gate rejected a physical
@@ -231,80 +334,118 @@ func (e *runtimeSendBlockedError) Error() string { return e.cause.Error() }
 func (e *runtimeSendBlockedError) Unwrap() error { return e.cause }
 
 // Send issues the request using the supplied credentials and returns a stream
-// of events. beforeSend runs immediately before each physical runtime request,
-// including the one-time retry after a 401/403 credential refresh.
+// of events. It takes the account's CreateResponse path when the runtime says
+// the create_response_api experiment is armed for it, and
+// GenerateAssistantResponse otherwise — the same choice kiro-cli's engine
+// makes, down to staying on the old path when the lookup fails.
+//
+// beforeSend runs immediately before each physical model request, including
+// the one-time retry after a 401/403 credential refresh. The capability
+// lookup that selects the path precedes it: it carries no conversation and
+// is cached per account.
 func (c *KiroClient) Send(ctx context.Context, creds kiroCredentials, req *kiroRequest, beforeSend func() error) (*kiroStream, error) {
-	stream, status, body, err := c.sendOnce(ctx, creds, req, beforeSend)
+	token, err := creds.accessToken(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if stream != nil {
+	region := creds.apiRegion()
+	arn := req.ProfileArn
+	if arn == "" {
+		arn, _ = creds.profileArn(ctx) // best effort; some tiers don't need it
+	}
+	key := capabilityKey(creds.accountID(), arn)
+	caps := c.capabilities(ctx, token, key, region, arn)
+
+	send := func(ctx context.Context, token string) (*kiroStream, error) {
+		if caps.createResponse {
+			return c.sendCreateResponse(ctx, region, token, arn, req, caps, beforeSend)
+		}
+		return c.sendGenerateAssistantResponse(ctx, region, token, req, beforeSend)
+	}
+	stream, err := send(ctx, token)
+	if err == nil {
 		return stream, nil
 	}
-	// Non-2xx on first try.
-	if status == http.StatusUnauthorized || status == http.StatusForbidden {
-		if rerr := creds.refresh(ctx); rerr == nil {
-			previous := &kiroHTTPError{Status: status, Body: body}
-			stream, status, body, err = c.sendOnce(ctx, creds, req, beforeSend)
-			if err != nil {
-				var blocked *runtimeSendBlockedError
-				if errors.As(err, &blocked) {
-					return nil, &runtimeSendBlockedError{cause: blocked.cause, previous: previous}
-				}
-				return nil, err
-			}
-			if stream != nil {
-				return stream, nil
-			}
-		}
+	var rejected *kiroHTTPError
+	if !errors.As(err, &rejected) || (rejected.Status != http.StatusUnauthorized && rejected.Status != http.StatusForbidden) {
+		return nil, err
 	}
-	return nil, &kiroHTTPError{Status: status, Body: body}
+	// The dispatch gate (beforeSend) runs inside each attempt, after request
+	// preparation and immediately before the HTTP request is issued.
+	if rerr := creds.refresh(ctx); rerr != nil {
+		return nil, rejected
+	}
+	token, terr := creds.accessToken(ctx)
+	if terr != nil {
+		return nil, rejected
+	}
+	stream, err = send(ctx, token)
+	if err != nil {
+		var blocked *runtimeSendBlockedError
+		if errors.As(err, &blocked) {
+			return nil, &runtimeSendBlockedError{cause: blocked.cause, previous: rejected}
+		}
+		return nil, err
+	}
+	// A refresh may have been due to the token the capability lookup saw
+	// fail; let the next request ask again instead of waiting out the backoff.
+	c.forgetCapabilities(key)
+	return stream, nil
 }
 
-// sendOnce performs a single attempt. On success it returns a stream; on a
-// non-2xx response it returns (nil, status, body, nil). The dispatch gate runs
-// after request preparation and immediately before the HTTP request is issued.
-func (c *KiroClient) sendOnce(ctx context.Context, creds kiroCredentials, req *kiroRequest, beforeSend func() error) (*kiroStream, int, string, error) {
-	token, err := creds.accessToken(ctx)
+// legacyRequestBody is the GenerateAssistantResponse body kiro-cli's engine
+// sends through its SDK.
+type legacyRequestBody struct {
+	ConversationState            kiroConversationState `json:"conversationState"`
+	ProfileArn                   string                `json:"profileArn,omitempty"`
+	AdditionalModelRequestFields map[string]any        `json:"additionalModelRequestFields,omitempty"`
+	AgentMode                    string                `json:"agentMode,omitempty"`
+}
+
+// sendGenerateAssistantResponse issues one GenerateAssistantResponse attempt.
+// A non-2xx response is returned as a *kiroHTTPError.
+func (c *KiroClient) sendGenerateAssistantResponse(ctx context.Context, region, token string, req *kiroRequest, beforeSend func() error) (*kiroStream, error) {
+	payload, err := json.Marshal(legacyRequestBody{
+		ConversationState:            req.ConversationState,
+		ProfileArn:                   req.ProfileArn,
+		AdditionalModelRequestFields: req.AdditionalModelRequestFields,
+		AgentMode:                    req.AgentMode,
+	})
 	if err != nil {
-		return nil, 0, "", err
+		return nil, err
 	}
 
-	payload, err := json.Marshal(req)
-	if err != nil {
-		return nil, 0, "", err
-	}
-
-	endpoint := c.runtimeEndpoint(creds.apiRegion())
+	endpoint := c.runtimeEndpoint(region)
 	if os.Getenv("KIRO_DEBUG") != "" {
 		fmt.Fprintf(os.Stderr, "[kiro-debug] POST %s\n[kiro-debug] body: %s\n", endpoint, payload)
 	}
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, 0, "", err
+		return nil, err
 	}
-	httpReq.Header.Set("Content-Type", "application/x-amz-json-1.0")
-	httpReq.Header.Set("X-Amz-Target", "AmazonCodeWhispererStreamingService.GenerateAssistantResponse")
-	applyKiroHeaders(httpReq, token, creds.machineID())
+	httpReq.Header["Content-Type"] = []string{"application/x-amz-json-1.0"}
+	httpReq.Header["x-amz-target"] = []string{"KiroRuntimeService.GenerateAssistantResponse"}
+	applyKiroSDKHeaders(httpReq, kiroSDKRuntime, token, 3)
+	if req.AgentMode != "" {
+		httpReq.Header["x-amzn-kiro-agent-mode"] = []string{req.AgentMode}
+	}
 
 	if beforeSend != nil {
 		if err := beforeSend(); err != nil {
-			return nil, 0, "", &runtimeSendBlockedError{cause: err}
+			return nil, &runtimeSendBlockedError{cause: err}
 		}
 	}
-	resp, err := c.client.Do(httpReq)
+	resp, err := c.legacy.Do(httpReq)
 	if err != nil {
-		return nil, 0, "", err
+		return nil, err
 	}
-
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body := readSnippet(resp.Body)
 		resp.Body.Close()
-		return nil, resp.StatusCode, body, nil
+		return nil, responsesHTTPError(resp.StatusCode, body)
 	}
-
-	return &kiroStream{resp: resp, dec: newEventStreamDecoder(resp.Body)}, resp.StatusCode, "", nil
+	return &kiroStream{src: newAWSEventSource(resp)}, nil
 }
 
 // primeUntil buffers events until ready accepts one, an error/EOF arrives, or
@@ -370,32 +511,20 @@ func (s *kiroStream) Recv() (*kiroEvent, error) {
 	return s.deliver(ev, err)
 }
 
-// recvRaw reads the next event directly from the decoder, bypassing the peek
+// recvRaw reads the next event directly from the source, bypassing the peek
 // buffer.
 func (s *kiroStream) recvRaw() (*kiroEvent, error) {
-	msg, err := s.dec.Next()
-	if err != nil {
-		return nil, err
-	}
-	if os.Getenv("KIRO_DEBUG_STREAM") != "" {
-		fmt.Fprintf(os.Stderr, "[kiro-stream] :message-type=%s :event-type=%s :exception-type=%s payload=%s\n",
-			msg.messageType(), msg.eventType(), msg.exceptionType(), msg.payload)
-	}
-	return parseKiroMessage(msg), nil
+	return s.src.Next()
 }
 
 // Close releases the underlying response body. It closes directly rather than
-// draining first: closing a still-streaming event-stream early, draining to EOF
-// could block until the server sends more bytes. The cost is that this HTTP/1.1
-// connection is not reused, an acceptable trade for not stalling failover and
-// context-size retries, which close a stream before it completes.
+// draining first: closing a still-streaming response early, draining to EOF
+// could block until the server sends more bytes. The cost is that an HTTP/1.1
+// connection carrying the stream is not reused, an acceptable trade for not
+// stalling failover and context-size retries, which close a stream before it
+// completes.
 func (s *kiroStream) Close() error {
-	if s.resp != nil && s.resp.Body != nil {
-		if err := s.resp.Body.Close(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return s.src.Close()
 }
 
 func normalizeKiroEventKind(kind string) string {
@@ -524,26 +653,15 @@ func extractMessageAndReason(payload []byte) (message, reason string) {
 	return string(payload), reason
 }
 
-// reason parses the CodeWhisperer reason code out of a non-2xx runtime response
-// body (a ValidationException is {"message":...,"reason":...}). Returns "" when
-// the body is not JSON or carries no reason.
+// reason returns the machine-readable reason code of the error, or "".
 func (e *kiroHTTPError) reason() string {
-	if e.ReasonCode != "" {
-		return e.ReasonCode
-	}
-	var p struct {
-		Reason string `json:"reason"`
-	}
-	if err := json.Unmarshal([]byte(e.Body), &p); err == nil {
-		return p.Reason
-	}
-	return ""
+	return e.ReasonCode
 }
 
-// kiroHTTPError carries a non-2xx runtime response or a pre-stream exception.
-// Kind carries the upstream event/exception type (e.g. "serviceQuotaExceededError")
-// when the error originated as an in-stream event frame; it is empty for plain HTTP
-// responses, where the Status code carries the equivalent signal.
+// kiroHTTPError carries a non-2xx runtime response or a failed turn. Kind is
+// the exception the runtime's error maps to (e.g.
+// "ServiceQuotaExceededException"); ReasonCode is its machine-readable reason
+// when the error carried one.
 type kiroHTTPError struct {
 	Status     int
 	Body       string
@@ -701,11 +819,10 @@ func (m kiroModelInfo) effort() (effortConfig, bool) {
 // ---------------------------------------------------------------------------
 // Account usage / limits (GetUsageLimits).
 //
-// GetUsageLimits is a KiroControlPlaneBearerClient operation with the HTTP
-// binding GET /getUsageLimits, served from the same management.<region>.kiro.dev
-// host we already use for ListAvailableModels / ListAvailableProfiles. Kiro's
-// own IDE queries it here (the AWS-native q.<region>.amazonaws.com endpoint is
-// an equivalent alternative we do not need).
+// GetUsageLimits is a KiroControlPlaneBearerService operation served from
+// management.<region>.kiro.dev, like ListAvailableModels and
+// ListAvailableProfiles. The official CLI calls it as an AWS JSON operation,
+// and so does this service.
 // ---------------------------------------------------------------------------
 
 // kiroUsage is a parsed, page-friendly view of a GetUsageLimits response. Raw
@@ -1023,64 +1140,49 @@ func parseKiroUsage(raw []byte) (*kiroUsage, error) {
 	return u, nil
 }
 
+// usageLimitsRequest is the body of a GetUsageLimits call. isEmailRequired is
+// the one member the official client does not send: this service asks for the
+// email because the admin page lists accounts by it.
+type usageLimitsRequest struct {
+	ProfileArn      string `json:"profileArn,omitempty"`
+	Origin          string `json:"origin"`
+	IsEmailRequired bool   `json:"isEmailRequired,omitempty"`
+}
+
 // GetUsage fetches the account's usage/limits from the control plane. On a
 // 401/403 the token is force-refreshed and the request retried once.
 func (c *KiroClient) GetUsage(ctx context.Context, creds kiroCredentials) (*kiroUsage, error) {
-	raw, status, err := c.getUsageOnce(ctx, creds)
+	token, err := creds.accessToken(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+	arn, _ := creds.profileArn(ctx) // best effort; some tiers don't need it
+	region := creds.apiRegion()
+
+	raw, err := c.usageRaw(ctx, region, token, arn)
+	if isAuthRejected(err) {
 		if rerr := creds.refresh(ctx); rerr == nil {
-			raw, status, err = c.getUsageOnce(ctx, creds)
-			if err != nil {
-				return nil, err
+			if token, terr := creds.accessToken(ctx); terr == nil {
+				raw, err = c.usageRaw(ctx, region, token, arn)
 			}
 		}
 	}
-	if status < 200 || status >= 300 {
-		return nil, &kiroHTTPError{Status: status, Body: string(raw)}
+	if err != nil {
+		return nil, err
 	}
 	return parseKiroUsage(raw)
 }
 
-// getUsageOnce performs a single GET /getUsageLimits attempt, returning the body
-// and HTTP status.
-func (c *KiroClient) getUsageOnce(ctx context.Context, creds kiroCredentials) ([]byte, int, error) {
-	token, err := creds.accessToken(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	arn, _ := creds.profileArn(ctx) // best effort; some tiers don't need it
-
-	endpoint := fmt.Sprintf("https://management.%s.kiro.dev/getUsageLimits", creds.apiRegion())
-	q := url.Values{
-		"origin":          {"AI_EDITOR"},
-		"resourceType":    {"AGENTIC_REQUEST"},
-		"isEmailRequired": {"true"},
-	}
-	if arn != "" {
-		q.Set("profileArn", arn)
-	}
-	reqURL := endpoint + "?" + q.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return nil, 0, err
-	}
-	req.Header.Set("Accept", "application/json")
-	applyKiroHeaders(req, token, creds.machineID())
-
-	resp, err := c.client.Do(req)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, resp.StatusCode, err
-	}
-	return body, resp.StatusCode, nil
+// usageRaw performs one GetUsageLimits call and returns the raw response body.
+func (c *KiroClient) usageRaw(ctx context.Context, region, token, arn string) (json.RawMessage, error) {
+	var raw json.RawMessage
+	err := c.postAWSJSON(ctx, kiroSDKControlPlane, c.managementEndpoint(region),
+		"KiroControlPlaneBearerService.GetUsageLimits", 1, token, usageLimitsRequest{
+			ProfileArn:      arn,
+			Origin:          kiroOrigin,
+			IsEmailRequired: true,
+		}, &raw)
+	return raw, err
 }
 
 // listAvailableModelsWire mirrors a ListAvailableModels response. defaultModel
@@ -1120,6 +1222,13 @@ func defaultModelID(raw json.RawMessage) string {
 // observed catalog size, so a backend echo of nextToken cannot spin forever.
 const listModelsPageLimit = 8
 
+// listAvailableModelsRequest is the body of a ListAvailableModels call.
+type listAvailableModelsRequest struct {
+	Origin     string `json:"origin"`
+	ProfileArn string `json:"profileArn,omitempty"`
+	NextToken  string `json:"nextToken,omitempty"`
+}
+
 // ListModels queries the Kiro control plane for the model IDs available to this
 // account (KiroControlPlaneBearerService.ListAvailableModels). When the
 // response names a defaultModel, the matching entry is flagged Default so
@@ -1130,44 +1239,18 @@ func (c *KiroClient) ListModels(ctx context.Context, creds kiroCredentials) ([]k
 		return nil, err
 	}
 	arn, _ := creds.profileArn(ctx) // best effort; some tiers don't need it
-
-	endpoint := fmt.Sprintf("https://management.%s.kiro.dev/", creds.apiRegion())
+	endpoint := c.managementEndpoint(creds.apiRegion())
 
 	var merged []kiroModelInfo
 	var defaultModel string
 	nextToken := ""
 	for page := 0; ; page++ {
-		reqBody := map[string]any{"origin": "AI_EDITOR"}
-		if arn != "" {
-			reqBody["profileArn"] = arn
-		}
-		if nextToken != "" {
-			reqBody["nextToken"] = nextToken
-		}
-		payload, _ := json.Marshal(reqBody)
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/x-amz-json-1.0")
-		req.Header.Set("X-Amz-Target", "KiroControlPlaneBearerService.ListAvailableModels")
-		applyKiroHeaders(req, token, creds.machineID())
-
-		resp, err := c.client.Do(req)
-		if err != nil {
-			return nil, err
-		}
 		var out listAvailableModelsWire
-		decodeErr := func() error {
-			defer resp.Body.Close()
-			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-				return &kiroHTTPError{Status: resp.StatusCode, Body: readSnippet(resp.Body)}
-			}
-			return json.NewDecoder(resp.Body).Decode(&out)
-		}()
-		if decodeErr != nil {
-			return nil, fmt.Errorf("decode models: %w", decodeErr)
+		err := c.postAWSJSON(ctx, kiroSDKControlPlane, endpoint,
+			"KiroControlPlaneBearerService.ListAvailableModels", 3, token,
+			listAvailableModelsRequest{Origin: kiroOrigin, ProfileArn: arn, NextToken: nextToken}, &out)
+		if err != nil {
+			return nil, fmt.Errorf("decode models: %w", err)
 		}
 
 		merged = append(merged, out.Models...)
@@ -1189,4 +1272,28 @@ func (c *KiroClient) ListModels(ctx context.Context, creds kiroCredentials) ([]k
 		}
 	}
 	return merged, nil
+}
+
+// ResolveProfileArn returns the first profile arn the account may use
+// (AmazonCodeWhispererService.ListAvailableProfiles).
+func (c *KiroClient) ResolveProfileArn(ctx context.Context, region, token string) (string, error) {
+	var out struct {
+		Profiles []struct {
+			Arn string `json:"arn"`
+		} `json:"profiles"`
+	}
+	if err := c.postAWSJSON(ctx, kiroSDKControlPlane, c.managementEndpoint(region),
+		"AmazonCodeWhispererService.ListAvailableProfiles", 3, token, struct{}{}, &out); err != nil {
+		return "", err
+	}
+	if len(out.Profiles) == 0 || out.Profiles[0].Arn == "" {
+		return "", fmt.Errorf("no profiles returned")
+	}
+	return out.Profiles[0].Arn, nil
+}
+
+// isAuthRejected reports whether an upstream call was rejected with 401/403.
+func isAuthRejected(err error) bool {
+	var he *kiroHTTPError
+	return errors.As(err, &he) && (he.Status == http.StatusUnauthorized || he.Status == http.StatusForbidden)
 }

@@ -5,8 +5,6 @@ go 1.26
 require github.com/google/uuid v1.6.0
 
 require (
-	github.com/aws/aws-sdk-go-v2 v1.42.1
-	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.37.0
 	github.com/aws/smithy-go v1.27.3
 	github.com/go-chi/chi/v5 v5.3.1
 	github.com/minio/selfupdate v0.6.0
@@ -18,8 +16,6 @@ require (
 
 require (
 	aead.dev/minisign v0.2.0 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/configsources v1.4.30 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.7.30 // indirect
 	github.com/davecgh/go-spew v1.1.1 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/pmezard/go-difflib v1.0.0 // indirect

@@ -388,7 +388,7 @@ func TestBuildKiroRequestBasic(t *testing.T) {
 	require.NotNil(t, um)
 	assert.Equal(t, "hello", um.Content)
 	assert.Equal(t, "claude-opus-4.8", um.ModelID)
-	assert.Equal(t, "AI_EDITOR", um.Origin)
+	assert.Equal(t, kiroOrigin, um.Origin)
 
 	// The system prompt is injected as a leading user/assistant turn pair in
 	// history, since the runtime honors it there but rejects the top-level field.
@@ -1154,13 +1154,13 @@ func TestConvertDocumentForwarded(t *testing.T) {
 	areq := &anthropicRequest{
 		Model: "claude-opus-4.8",
 		Messages: []anthropicMessage{{Role: "user", Content: json.RawMessage(
-			`[{"type":"document","title":"notes","source":{"type":"base64","media_type":"application/pdf","data":"QUJD"}}]`)}},
+			`[{"type":"document","title":"notes.txt","source":{"type":"base64","media_type":"application/pdf","data":"QUJD"}}]`)}},
 	}
 	k, err := buildKiroRequest(&Config{}, areq)
 	require.NoError(t, err)
 	um := k.ConversationState.CurrentMessage.UserInputMessage
 	require.Len(t, um.Documents, 1)
-	assert.Equal(t, "notes", um.Documents[0].Name)
+	assert.Equal(t, "notes", um.Documents[0].Name, "the title's extension is dropped")
 	assert.Equal(t, "pdf", um.Documents[0].Format)
 	assert.Equal(t, "QUJD", um.Documents[0].Source.Bytes)
 }
@@ -1180,6 +1180,23 @@ func TestConvertDocumentUnsupportedMediaType(t *testing.T) {
 		Source: &anthropicImageSource{Type: "base64", MediaType: "application/zip", Data: "UEs="}}
 	_, ok := convertDocument(b)
 	assert.False(t, ok)
+}
+
+func TestKiroDocumentName(t *testing.T) {
+	cases := map[string]string{
+		"notes.txt":                 "notes",
+		"Q3.2026.report":            "Q3-2026",
+		"file.tar.gz":               "file-tar",
+		"Quarterly  Report (final)": "Quarterly Report (final)",
+		"a/b:c*d":                   "a-b-c-d",
+		"预算.xlsx":                   "-",
+		"":                          "document",
+		".env":                      "document",
+		strings.Repeat("a", 250):    strings.Repeat("a", 200),
+	}
+	for title, want := range cases {
+		assert.Equal(t, want, kiroDocumentName(title), "%q", title)
+	}
 }
 
 func TestCachePointAttached(t *testing.T) {
@@ -1227,4 +1244,29 @@ func TestAssistantCachePointAttached(t *testing.T) {
 	require.NotNil(t, am)
 	require.NotNil(t, am.CachePoint)
 	assert.Equal(t, "default", am.CachePoint.Type)
+}
+
+// TestCacheControlDoesNotChangeTheWireBody pins that cache_control breakpoints
+// have no counterpart on CreateResponse: the runtime caches prefixes on its
+// own, and kiro-cli sends none.
+func TestCacheControlDoesNotChangeTheWireBody(t *testing.T) {
+	body := func(blockSuffix string) string {
+		areq := &anthropicRequest{
+			Model:  "claude-opus-4.8",
+			System: json.RawMessage(`[{"type":"text","text":"you are helpful"` + blockSuffix + `}]`),
+			Messages: []anthropicMessage{
+				{Role: "user", Content: json.RawMessage(`[{"type":"text","text":"big context"` + blockSuffix + `},{"type":"text","text":"weather?"}]`)},
+				{Role: "assistant", Content: json.RawMessage(`[{"type":"text","text":"sure"` + blockSuffix + `}]`)},
+				{Role: "user", Content: json.RawMessage(`"thanks"`)},
+			},
+		}
+		kreq, err := buildKiroRequestWithModelAndConversationID(&Config{}, areq, "claude-opus-4.8", "11111111-2222-4333-8444-555555555555")
+		require.NoError(t, err)
+		payload, err := encodeJSON(buildResponsesRequest(kreq, responsesOptions{}))
+		require.NoError(t, err)
+		return string(payload)
+	}
+	without := body("")
+	assert.Contains(t, without, `"content":"big contextweather?"`, "the breakpoint is not text")
+	assert.Equal(t, without, body(`,"cache_control":{"type":"ephemeral"}`))
 }

@@ -2,20 +2,21 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/ssooidc"
 	"github.com/google/uuid"
 )
 
@@ -41,14 +42,15 @@ import (
 // loopback are the same endpoint.
 // ---------------------------------------------------------------------------
 
-// kiroOIDCScopes are the CodeWhisperer scopes Kiro registers its client with.
+// kiroOIDCScopes are the CodeWhisperer scopes kiro-cli registers its client with.
 var kiroOIDCScopes = []string{
 	"codewhisperer:completions",
 	"codewhisperer:analysis",
 	"codewhisperer:conversations",
-	"codewhisperer:transformations",
-	"codewhisperer:taskassist",
 }
+
+// kiroOIDCClientName is the clientName kiro-cli registers its OIDC clients under.
+const kiroOIDCClientName = "Kiro CLI"
 
 // loginTTL is how long a started login may stay pending before it is discarded.
 const loginTTL = 10 * time.Minute
@@ -115,36 +117,107 @@ type createTokenResp struct {
 	TokenType    string `json:"tokenType"`
 }
 
-// postJSON posts a JSON body to url and decodes a JSON response into out. On a
-// non-2xx status it returns an error containing the (truncated) body.
-func (m *loginManager) postJSON(ctx context.Context, url string, body any, out any) error {
+// oidcAttempts is how many tries one SSO-OIDC call gets, matching the SDK
+// kiro-cli uses.
+const oidcAttempts = 3
+
+// registerClientRequest is the body of a RegisterClient call.
+type registerClientRequest struct {
+	ClientName   string   `json:"clientName"`
+	ClientType   string   `json:"clientType"`
+	Scopes       []string `json:"scopes"`
+	GrantTypes   []string `json:"grantTypes,omitempty"`
+	RedirectURIs []string `json:"redirectUris,omitempty"`
+	IssuerURL    string   `json:"issuerUrl,omitempty"`
+}
+
+// createTokenRequest is the body of a CreateToken call.
+type createTokenRequest struct {
+	ClientID     string `json:"clientId"`
+	ClientSecret string `json:"clientSecret"`
+	GrantType    string `json:"grantType"`
+	RefreshToken string `json:"refreshToken,omitempty"`
+	Code         string `json:"code,omitempty"`
+	RedirectURI  string `json:"redirectUri,omitempty"`
+	CodeVerifier string `json:"codeVerifier,omitempty"`
+}
+
+// oidcHTTPError is a non-2xx SSO-OIDC response.
+type oidcHTTPError struct {
+	url    string
+	code   int
+	status string
+	body   string
+}
+
+func (e *oidcHTTPError) Error() string {
+	return fmt.Sprintf("%s returned %s: %s", e.url, e.status, e.body)
+}
+
+// postOIDC posts a JSON body to an SSO-OIDC endpoint and decodes the JSON
+// response into out. A non-2xx status is returned as an *oidcHTTPError carrying
+// the (truncated) body. Transport failures and 5xx responses are retried, up to
+// oidcAttempts tries in all, as the SDK kiro-cli uses does.
+func postOIDC(ctx context.Context, client *http.Client, endpoint string, body, out any) error {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(payload))
+	for attempt := 1; ; attempt++ {
+		err := postOIDCOnce(ctx, client, endpoint, payload, attempt, out)
+		if err == nil {
+			return nil
+		}
+		var statusErr *oidcHTTPError
+		switch {
+		case errors.As(err, &statusErr) && statusErr.code < 500:
+			return err
+		case attempt >= oidcAttempts || ctx.Err() != nil:
+			return err
+		}
+		timer := time.NewTimer(time.Duration(attempt) * 500 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		}
+	}
+}
+
+// postOIDCOnce performs one SSO-OIDC attempt with the identity of kiro-cli's
+// Rust half (the AWS SDK for Rust).
+func postOIDCOnce(ctx context.Context, client *http.Client, endpoint string, payload []byte, attempt int, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	// Mimic the Kiro IDE's SSO-OIDC client (AWS SDK for JavaScript): the real
-	// IDE reaches oidc.*.amazonaws.com via the SDK, which stamps aws-sdk-js UA
-	// and amz-sdk-* headers on every call. Sending a bare request here would
-	// stick out next to those, so we reuse the same header set.
-	applyKiroHeaders(req, "", "")
-	resp, err := m.client.Do(req)
+	applyKiroOIDCHeaders(req)
+	req.Header["amz-sdk-request"] = []string{fmt.Sprintf("attempt=%d; max=%d", attempt, oidcAttempts)}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%s returned %s: %s", url, resp.Status, readSnippet(resp.Body))
+		return &oidcHTTPError{url: endpoint, code: resp.StatusCode, status: resp.Status, body: readSnippet(resp.Body)}
 	}
-	if out != nil {
-		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	if out == nil {
+		return nil
+	}
+	// The request offered gzip by name, so the transport leaves the body
+	// compressed and decoding is up to here.
+	body := io.Reader(io.LimitReader(resp.Body, 1<<20))
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gz, err := gzip.NewReader(body)
+		if err != nil {
 			return fmt.Errorf("decode response: %w", err)
 		}
+		defer gz.Close()
+		body = gz
+	}
+	if err := json.NewDecoder(body).Decode(out); err != nil {
+		return fmt.Errorf("decode response: %w", err)
 	}
 	return nil
 }
@@ -165,13 +238,13 @@ func (m *loginManager) startLogin(ctx context.Context, startURL, region, label, 
 
 	base := oidcBase(region)
 	var reg registerClientResp
-	err = m.postJSON(ctx, base+"/client/register", map[string]any{
-		"clientName":   "KiroCLI",
-		"clientType":   "public",
-		"scopes":       kiroOIDCScopes,
-		"grantTypes":   []string{"authorization_code", "refresh_token"},
-		"redirectUris": []string{redirectURI},
-		"issuerUrl":    startURL,
+	err = postOIDC(ctx, m.client, base+"/client/register", registerClientRequest{
+		ClientName:   kiroOIDCClientName,
+		ClientType:   "public",
+		Scopes:       kiroOIDCScopes,
+		GrantTypes:   []string{"authorization_code", "refresh_token"},
+		RedirectURIs: []string{redirectURI},
+		IssuerURL:    startURL,
 	}, &reg)
 	if err != nil {
 		return "", "", fmt.Errorf("register client: %w", err)
@@ -250,13 +323,13 @@ func (m *loginManager) completeLogin(ctx context.Context, state, code string) (*
 
 	base := oidcBase(p.region)
 	var tok createTokenResp
-	err := m.postJSON(ctx, base+"/token", map[string]any{
-		"clientId":     p.clientID,
-		"clientSecret": p.clientSecret,
-		"grantType":    "authorization_code",
-		"code":         code,
-		"redirectUri":  p.redirectURI,
-		"codeVerifier": p.codeVerifier,
+	err := postOIDC(ctx, m.client, base+"/token", createTokenRequest{
+		ClientID:     p.clientID,
+		ClientSecret: p.clientSecret,
+		GrantType:    "authorization_code",
+		Code:         code,
+		RedirectURI:  p.redirectURI,
+		CodeVerifier: p.codeVerifier,
 	}, &tok)
 	if err != nil {
 		return nil, fmt.Errorf("exchange code for token: %w", err)
@@ -314,32 +387,25 @@ func refreshAccountToken(ctx context.Context, client *http.Client, a StoredAccou
 		region = "us-east-1"
 	}
 
-	// CreateToken is an unauthenticated public API; AnonymousCredentials skips
-	// SigV4 signing. Region drives the oidc.<region>.amazonaws.com endpoint and
-	// HTTPClient reuses our proxy-aware client.
-	oidc := ssooidc.New(ssooidc.Options{
-		Region:      region,
-		HTTPClient:  client,
-		Credentials: aws.AnonymousCredentials{},
-	})
-	out, err := oidc.CreateToken(ctx, &ssooidc.CreateTokenInput{
-		ClientId:     aws.String(a.ClientID),
-		ClientSecret: aws.String(a.ClientSecret),
-		GrantType:    aws.String("refresh_token"),
-		RefreshToken: aws.String(a.RefreshToken),
-	})
+	// CreateToken is an unauthenticated public API; the account's own client
+	// registration is the credential.
+	var tok createTokenResp
+	err = postOIDC(ctx, client, oidcBase(region)+"/token", createTokenRequest{
+		ClientID:     a.ClientID,
+		ClientSecret: a.ClientSecret,
+		GrantType:    "refresh_token",
+		RefreshToken: a.RefreshToken,
+	}, &tok)
 	if err != nil {
 		return "", "", "", fmt.Errorf("call SSO-OIDC CreateToken: %w", err)
 	}
-	if out.AccessToken == nil || *out.AccessToken == "" {
+	if tok.AccessToken == "" {
 		return "", "", "", fmt.Errorf("CreateToken returned an empty accessToken")
 	}
-	accessToken = *out.AccessToken
-	if out.RefreshToken != nil {
-		refreshToken = *out.RefreshToken
-	}
-	if out.ExpiresIn > 0 {
-		expiresAt = time.Now().Add(time.Duration(out.ExpiresIn) * time.Second).
+	accessToken = tok.AccessToken
+	refreshToken = tok.RefreshToken
+	if tok.ExpiresIn > 0 {
+		expiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).
 			UTC().Format("2006-01-02T15:04:05.000Z")
 	}
 	return accessToken, refreshToken, expiresAt, nil
@@ -362,83 +428,25 @@ type accountIdentity struct {
 	UserID string
 }
 
-// fetchAccountIdentity resolves the account email and IdC userId via
-// getUsageLimits (userInfo) using the given bearer token. It is best-effort: a
-// zero accountIdentity is returned on any failure. Email is cosmetic (shown in
-// the admin list); userId is the primary dedup key (see StoredAccount.UserID).
+// fetchAccountIdentity resolves the account email and IdC userId from the
+// userInfo of a GetUsageLimits call made with the given bearer token. It is
+// best-effort: a zero accountIdentity is returned on any failure. Email is
+// cosmetic (shown in the admin list); userId is the primary dedup key (see
+// StoredAccount.UserID).
 func fetchAccountIdentity(ctx context.Context, client *http.Client, region, arn, accessToken string) accountIdentity {
-	if region == "" {
-		region = "us-east-1"
-	}
-	endpoint := fmt.Sprintf("https://management.%s.kiro.dev/getUsageLimits", region)
-	q := url.Values{
-		"origin":          {"AI_EDITOR"},
-		"resourceType":    {"AGENTIC_REQUEST"},
-		"isEmailRequired": {"true"},
-	}
-	if arn != "" {
-		q.Set("profileArn", arn)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+"?"+q.Encode(), nil)
+	raw, err := NewKiroClient(client).usageRaw(ctx, region, accessToken, arn)
 	if err != nil {
 		return accountIdentity{}
 	}
-	req.Header.Set("Accept", "application/json")
-	applyKiroHeaders(req, accessToken, "")
-
-	resp, err := client.Do(req)
+	u, err := parseKiroUsage(raw)
 	if err != nil {
 		return accountIdentity{}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return accountIdentity{}
-	}
-	var out struct {
-		UserInfo struct {
-			Email  string `json:"email"`
-			UserID string `json:"userId"`
-		} `json:"userInfo"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return accountIdentity{}
-	}
-	return accountIdentity{Email: out.UserInfo.Email, UserID: out.UserInfo.UserID}
+	return accountIdentity{Email: u.Email, UserID: u.UserID}
 }
 
-// resolveProfileArn calls ListAvailableProfiles on the management endpoint with
-// the given bearer token and returns the first profile's arn.
+// resolveProfileArn returns the first profile arn the account may use
+// (AmazonCodeWhispererService.ListAvailableProfiles).
 func resolveProfileArn(ctx context.Context, client *http.Client, region, accessToken string) (string, error) {
-	if region == "" {
-		region = "us-east-1"
-	}
-	endpoint := fmt.Sprintf("https://management.%s.kiro.dev/", region)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte("{}")))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/x-amz-json-1.0")
-	req.Header.Set("X-Amz-Target", "AmazonCodeWhispererService.ListAvailableProfiles")
-	applyKiroHeaders(req, accessToken, "")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("%s: %s", resp.Status, readSnippet(resp.Body))
-	}
-	var out struct {
-		Profiles []struct {
-			Arn string `json:"arn"`
-		} `json:"profiles"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return "", err
-	}
-	if len(out.Profiles) == 0 || out.Profiles[0].Arn == "" {
-		return "", fmt.Errorf("no profiles returned")
-	}
-	return out.Profiles[0].Arn, nil
+	return NewKiroClient(client).ResolveProfileArn(ctx, region, accessToken)
 }

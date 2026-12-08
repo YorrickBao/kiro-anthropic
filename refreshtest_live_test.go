@@ -5,7 +5,13 @@
 // rotates with a grace period (both succeed, tokens fork) or strictly
 // single-use (one fails with invalid_grant).
 //
-// This consumes one refresh-token rotation and mutates your local token chain.
+// This consumes one refresh-token rotation and mutates the supplied token
+// chain, so feed it a chain nothing else is refreshing. Credentials come from
+// the environment:
+//
+//	CLIENT_ID, CLIENT_SECRET, REFRESH_TOKEN   (required)
+//	REGION                                    (optional, default us-east-1)
+//
 // Run explicitly:
 //
 //	go test -tags liverefreshtest -run TestLiveRefreshRace -v ./.
@@ -21,28 +27,15 @@ import (
 )
 
 func TestLiveRefreshRace(t *testing.T) {
-	tokenFile := os.Getenv("TOKEN_FILE")
-	if tokenFile == "" {
-		tokenFile = liveDefaultTokenFile()
+	clientID, clientSecret, refreshToken := os.Getenv("CLIENT_ID"), os.Getenv("CLIENT_SECRET"), os.Getenv("REFRESH_TOKEN")
+	if clientID == "" || clientSecret == "" || refreshToken == "" {
+		t.Skip("CLIENT_ID, CLIENT_SECRET and REFRESH_TOKEN must be set")
 	}
-	t.Logf("using token file: %s", tokenFile)
-
-	tok, err := loadToken(tokenFile)
-	if err != nil {
-		t.Fatalf("loadToken: %v", err)
-	}
-	if tok.RefreshToken == "" {
-		t.Fatalf("token file has no refreshToken")
-	}
-	clientID, clientSecret := findClientRegistration(tokenFile, tok.ClientIDHash)
-	if clientID == "" || clientSecret == "" {
-		t.Fatalf("could not locate client registration for %q", tok.ClientIDHash)
-	}
-	region := tok.Region
+	region := os.Getenv("REGION")
 	if region == "" {
 		region = "us-east-1"
 	}
-	t.Logf("region=%s clientID=%s... profileArn set=%v", region, clientID[:8], tok.ProfileArn != "")
+	t.Logf("region=%s clientID=%s...", region, clientID[:8])
 
 	// Same starting refresh token for both goroutines — this is the race we
 	// want to observe. singleflight is deliberately NOT used here.
@@ -50,7 +43,7 @@ func TestLiveRefreshRace(t *testing.T) {
 		Region:       region,
 		ClientID:     clientID,
 		ClientSecret: clientSecret,
-		RefreshToken: tok.RefreshToken,
+		RefreshToken: refreshToken,
 	}
 	client := newHTTPClient(defaultProxyURL)
 
@@ -128,12 +121,4 @@ func short(s string) string {
 		return s
 	}
 	return s[:12]
-}
-
-func liveDefaultTokenFile() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return home + "/.aws/sso/cache/kiro-auth-token.json"
 }

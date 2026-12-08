@@ -153,16 +153,6 @@ func TestExtractMessageAndReason(t *testing.T) {
 	assert.Equal(t, "THINKING_SIGNATURE_INVALID", reason)
 }
 
-func TestKiroHTTPErrorReason(t *testing.T) {
-	e := &kiroHTTPError{Status: 400, Body: `{"message":"m","reason":"THINKING_SIGNATURE_INVALID"}`}
-	assert.Equal(t, "THINKING_SIGNATURE_INVALID", e.reason())
-	assert.Equal(t, "PROMPT_TOO_LONG", (&kiroHTTPError{
-		Body:       `{"reason":"OTHER"}`,
-		ReasonCode: "PROMPT_TOO_LONG",
-	}).reason(), "explicit stream reason should take precedence")
-	assert.Empty(t, (&kiroHTTPError{Body: "not json"}).reason(), "non-json reason should be empty")
-}
-
 func TestParseReasoningContentEvent(t *testing.T) {
 	// text chunk
 	ev := parseKiroMessage(&eventMessage{
@@ -199,13 +189,13 @@ func TestMapStopReason(t *testing.T) {
 
 // --- ListAvailableModels: defaultModel flagging + defensive pagination ---
 
-// fakeListCreds satisfies kiroCredentials for control-plane unit tests.
-type fakeListCreds struct{ token, region, arn string }
+// fakeListCreds satisfies kiroCredentials for unit tests.
+type fakeListCreds struct{ id, token, region, arn string }
 
+func (f fakeListCreds) accountID() string                           { return f.id }
 func (f fakeListCreds) accessToken(context.Context) (string, error) { return f.token, nil }
 func (f fakeListCreds) apiRegion() string                           { return f.region }
 func (f fakeListCreds) profileArn(context.Context) (string, error)  { return f.arn, nil }
-func (f fakeListCreds) machineID() string                           { return "" }
 func (f fakeListCreds) refresh(context.Context) error               { return nil }
 
 func TestListModelsFlagsBackendDefault(t *testing.T) {
@@ -265,7 +255,7 @@ func TestListModelsFollowsNextToken(t *testing.T) {
 	require.Len(t, bodies, 2)
 	assert.Nil(t, bodies[0]["nextToken"])
 	assert.Equal(t, "page-2", bodies[1]["nextToken"], "second page must carry the token")
-	assert.Equal(t, "AI_EDITOR", bodies[1]["origin"])
+	assert.Equal(t, kiroOrigin, bodies[1]["origin"])
 }
 
 // --- GetUsageLimits: bonus packs + add-on metadata (lenient decode) ---

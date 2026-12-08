@@ -17,18 +17,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func protocolEventFrame(kind, payload string) []byte {
-	headers := append(
-		esStringHeader(":message-type", "event"),
-		esStringHeader(":event-type", kind)...,
-	)
-	return esFrame(headers, []byte(payload))
-}
-
 func TestOpenStreamScansIgnoredFramesBeforeFailure(t *testing.T) {
 	rt := newFakeRuntime(t)
 	ignored := protocolEventFrame("contextUsageEvent", `{}`)
-	rt.bodies["Bearer bad"] = append(ignored, exceptionFrame("InternalServerException", "failed")...)
+	rt.bodies["Bearer bad"] = append(ignored, serverErrorFrame("failed")...)
 	rt.bodies["Bearer good"] = contentFrame("ok")
 	s := serverWithPool(t, rt, "bad", "good")
 
@@ -47,7 +39,7 @@ func TestOpenStreamScansSuppressedReasoningBeforeFailure(t *testing.T) {
 	rt.modelsFor["Bearer bad"] = []kiroModelInfo{model}
 	rt.modelsFor["Bearer good"] = []kiroModelInfo{model}
 	reasoning := protocolEventFrame("reasoningContentEvent", `{"text":"hidden"}`)
-	rt.bodies["Bearer bad"] = append(reasoning, exceptionFrame("InternalServerException", "failed")...)
+	rt.bodies["Bearer bad"] = append(reasoning, serverErrorFrame("failed")...)
 	rt.bodies["Bearer good"] = contentFrame("ok")
 	s := serverWithPool(t, rt, "bad", "good")
 	areq := msgAreq("claude-sonnet-5")
@@ -201,7 +193,7 @@ func TestEnsureModelsCoalescesConcurrentMisses(t *testing.T) {
 	started := make(chan struct{})
 	release := make(chan struct{})
 	s := newUsageBackedServer(t, false, func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-Amz-Target") != "KiroControlPlaneBearerService.ListAvailableModels" {
+		if requestTarget(r) != "KiroControlPlaneBearerService.ListAvailableModels" {
 			http.NotFound(w, r)
 			return
 		}
@@ -248,7 +240,7 @@ func TestWarmAllAccountsHasFixedUpstreamConcurrency(t *testing.T) {
 			}
 		}
 		<-release
-		if r.Header.Get("X-Amz-Target") == "KiroControlPlaneBearerService.ListAvailableModels" {
+		if requestTarget(r) == "KiroControlPlaneBearerService.ListAvailableModels" {
 			writeJSON(w, http.StatusOK, map[string]any{"models": []map[string]any{{"modelId": "claude-sonnet-5"}}})
 			return
 		}

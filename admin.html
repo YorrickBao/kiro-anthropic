@@ -411,7 +411,7 @@
             </li>
             <li>
               <div class="selection-step-head"><span class="selection-step-title">同层选号</span><span class="selection-step-meta">AFFINITY / RR</span></div>
-              <p>有效 <code>x-claude-code-session-id</code> 使用 rendezvous hash；否则按 round-robin 轮询。额度层级始终优先于会话亲和。</p>
+              <p>有效 <code>x-claude-code-session-id</code>（或 OpenCode、omp、Codex 的会话头；<code>/v1/responses</code> 还接受 <code>prompt_cache_key</code>）使用 rendezvous hash；否则按 round-robin 轮询。额度层级始终优先于会话亲和。</p>
             </li>
             <li>
               <div class="selection-step-head"><span class="selection-step-title">失败转移</span><span class="selection-step-meta">FAILOVER · 60S</span></div>

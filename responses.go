@@ -5,9 +5,12 @@ package main
 //
 // Served for Responses-only clients (Codex CLI since it dropped chat wire),
 // translated to the same internal anthropicRequest + kiro stream path as
-// /v1/messages. Stateless by design: the stateless subset (store:false, full
-// history in input) is the only mode Codex and friends use, so there is no
-// server-side conversation store and previous_response_id is rejected.
+// /v1/messages. Stateless as to OpenAI's conversation store: the stateless
+// subset (store:false, full history in input) is the only mode Codex and
+// friends use, so there is no server-side conversation store and
+// previous_response_id is rejected. Session affinity is the same as on
+// /v1/messages: a session header, or else the body's prompt_cache_key, keeps
+// a conversation on one account and one Kiro conversation.
 //
 // Server-executed tools (web_search, file_search, code_interpreter, computer
 // use, hosted MCP) have no Kiro counterpart and are rejected with a plain 400
@@ -45,12 +48,15 @@ type responsesRequest struct {
 	Reasoning          *responsesReasoning `json:"reasoning"`
 	PreviousResponseID string              `json:"previous_response_id"`
 	Background         bool                `json:"background"`
+	// prompt_cache_key names the conversation the client wants its prompt
+	// cache keyed on. It stands in for the session when no header announces
+	// one, which is how Codex and omp's openai-responses provider arrive here.
+	PromptCacheKey string `json:"prompt_cache_key"`
 	// Accepted and ignored: the stateless Codex shape carries them, but none
 	// of them changes the translation.
 	Store             *bool           `json:"store"`
 	Include           []string        `json:"include"`
 	ParallelToolCalls *bool           `json:"parallel_tool_calls"`
-	PromptCacheKey    string          `json:"prompt_cache_key"`
 	ServiceTier       string          `json:"service_tier"`
 	Metadata          json.RawMessage `json:"metadata"`
 	Text              json.RawMessage `json:"text"`
@@ -114,6 +120,9 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeResponsesError(w, r, http.StatusUnauthorized, "authentication_error", "invalid api key")
 		return
 	}
+	r, session := s.lookupSession(r, requestSessionID(r))
+	// The body may bind a session further down, so read the binding at the end.
+	defer func() { session.close() }()
 	body, err := io.ReadAll(io.LimitReader(r.Body, 32*1024*1024))
 	if err != nil {
 		writeResponsesError(w, r, http.StatusBadRequest, "invalid_request_error", "failed to read request body")
@@ -128,6 +137,10 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if err := validateResponsesRequest(&req); err != nil {
 		writeResponsesError(w, r, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
+	}
+	if session == nil {
+		// The body can announce the conversation when no header does.
+		r, session = s.lookupSession(r, normalizeSessionID(req.PromptCacheKey))
 	}
 
 	areq, err := responsesToAnthropic(&req)
@@ -149,6 +162,16 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeResponsesError(w, r, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
+	}
+	if session != nil {
+		if err := session.pin(r.Context(), s, kreq); err != nil {
+			if r.Context().Err() != nil {
+				noteCanceled(r.Context())
+				return
+			}
+			writeResponsesError(w, r, http.StatusServiceUnavailable, "api_error", err.Error())
+			return
+		}
 	}
 
 	// Pre-stream account selection with failover, identical to /v1/messages.

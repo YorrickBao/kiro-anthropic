@@ -346,7 +346,7 @@ func TestMessagesUsesClaudeCodeSessionAffinity(t *testing.T) {
 		}
 		s := serverWithPool(t, rt, "a", "b")
 		handler := s.Handler()
-		sessionID := strings.Repeat("s", maxClaudeCodeSessionIDBytes)
+		sessionID := strings.Repeat("s", maxSessionIDBytes)
 		expected := requireLease(t, s.selector.pickFor(map[string]bool{}, sessionID)).creds.id
 
 		send(t, handler, sessionID)
@@ -378,7 +378,7 @@ func TestMessagesUsesClaudeCodeSessionAffinity(t *testing.T) {
 		}
 		s := serverWithPool(t, rt, "a", "b")
 		handler := s.Handler()
-		sessionID := strings.Repeat("s", maxClaudeCodeSessionIDBytes+1)
+		sessionID := strings.Repeat("s", maxSessionIDBytes+1)
 
 		send(t, handler, sessionID)
 		send(t, handler, sessionID)

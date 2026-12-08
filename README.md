@@ -54,14 +54,14 @@
 - **工具调用 / 函数调用**：完整的 `tools` → `tool_use` → `tool_result` 多轮闭环。
 - **图片输入**：`png` / `jpeg` / `gif` / `webp`（已实测可正常识图）。支持 base64，也支持远程 `url`（下载后内联为 base64，带 SSRF 防护、15s 超时与 10MB 上限）。
 - **文档输入**：user 消息中的 `document` 块（base64，`application/pdf` / `text/plain` / `text/markdown` / `text/csv` 等）会转发给后端：`/v1/responses` 下映射为 `input_file` part（`filename` + data URL），`GenerateAssistantResponse` 下映射为 Kiro 的 `documents` 字段；`text` source 自动重编码为 base64；不支持的 media type 留 `[unsupported document omitted]` 提示。文档名由 `title` 清洗而来（去掉扩展名、其余非法字符换成 `-`），与 kiro-cli 相同。**能否读到内容取决于模型和类型**：不支持的模型，后端要么回 400（`Unsupported file type` / `document_model_not_supported`），要么收下却不交给模型（2026-12-08 实测：`grok-4.7` 能读 PDF；`kimi-k3` 报 400；`glm-5`、`deepseek-3.2` 看不到文件；纯文本 `txt` 连 `grok-4.7` 也读不到）。线形与 kiro-cli 引擎一致，这是后端侧行为。
-- **提示缓存**：`POST /v1/responses` 下前缀缓存由后端自动完成，请求里不需要断点；回退到 `GenerateAssistantResponse` 的账号才会把 `cache_control` 断点翻译成 `cachePoint`（`{"type":"default"}`）。
+- **提示缓存**：后端的前缀缓存按会话（`kiro:conversation_id`）划分：同一会话里之前发过的输入，后续请求按折扣计费（2026-12-08 实测 `kimi-k3` 约为全价的 13%，存活至少 5 分钟；`minimax-m2.1` 没有折扣），换一个会话 ID 就全价。所以多轮对话要带上会话（见下面的「会话亲和」），否则每个请求都是新会话。`POST /v1/responses` 下不需要断点，请求里的 `cache_control` 会被忽略；回退到 `GenerateAssistantResponse` 的账号才会把 `cache_control` 断点翻译成 `cachePoint`（`{"type":"default"}`）。
 - **系统提示词**：`system` 注入为历史首组 user/assistant 消息下发（实测 Kiro runtime 至今仍拒绝顶层 `systemPrompt` 字段，400 "Improperly formed request"）。
 - **推理 effort**：读取请求里的 `output_config.effort` / `reasoning_effort`，**未指定时默认顶格**，并按每个模型的档位自动 clamp。
 - **扩展思考（extended thinking）**：模型的思考过程通过 Anthropic 原生的 `thinking` / `redacted_thinking` 内容块透传（流式下发 `thinking_delta` + `signature_delta`）。多轮对话时思考块连同 `signature` 回传给后端（`/v1/responses` 下封装为 reasoning 项的 `encrypted_content` 信封）；若后端判定签名失效（`THINKING_SIGNATURE_INVALID`），自动剥离推理内容并重试一次。请求侧 `thinking: {type:"disabled"}` 会关闭思考块并把 effort 降到最低档。
 - **最大输出 tokens**：**Kiro 后端不强制执行 `max_tokens`**，实际输出长度由模型/effort 决定，`stop_reason` 基本不会是 `max_tokens`。`/v1/responses` 不转发该字段（kiro-cli 自己也不发）；回退通道仍按模型 schema clamp 后下发。
 - **模型能力发现** `GET /v1/models`：返回 `max_input_tokens`、`max_tokens`、`capabilities.effort`（上下文窗口、effort 档位）。
-- **账号池**：无主账号，所有请求按额度状态分层选号；同一 Claude Code session 在可用层内保持账号亲和，无 session 时 round-robin。账号来自管理页 IdC 登录；后台自动刷新令牌保活。池为空时 `/v1/messages` 返回 503。
-- **Claude Code 会话连续性**：有效的 `x-claude-code-session-id` 在当前服务进程内映射为稳定的 Kiro 会话 ID（UUID），模型重建、重试和账号故障转移都复用该 ID；24 小时无活动后自动过期。未传/无效 session 时每个入站请求生成独立 UUID，服务重启不会保留映射。
+- **账号池**：无主账号，所有请求按额度状态分层选号；同一会话在可用层内保持账号亲和，没有会话时 round-robin。账号来自管理页 IdC 登录；后台自动刷新令牌保活。池为空时 `/v1/messages` 返回 503。
+- **会话亲和**：请求头里的会话 ID（Claude Code、OpenCode、omp、Codex 都会自动发）在当前服务进程内映射为稳定的 Kiro 会话 ID（UUID），模型重建、重试和账号故障转移都复用该 ID；24 小时无活动后自动过期。没有会话的请求各自生成独立 UUID，服务重启不会保留映射。
 - **令牌自动刷新**：池里每个账号快过期时都用 SSO-OIDC 自动续期并写回；刷新经 singleflight 去重，请求路径与后台保活不会对同一账号重复发起 `CreateToken`。
 - **profileArn 自动解析**：企业/IdC 账号走 `ListAvailableProfiles`，免费/社交登录用内置固定 ARN；结果随账号存储。
 - **出站代理**：所有到 AWS / Kiro 的请求都走代理，默认 `http://127.0.0.1:7890`，可覆盖或关闭。
@@ -116,7 +116,7 @@ export NO_PROXY=127.0.0.1,localhost
 
 设置了 `--api-key` 时，把 `ANTHROPIC_API_KEY` 设成同一个值即可。
 
-Claude Code 会自动发送 `x-claude-code-session-id`。服务会先去除首尾空白；非空且不超过 1024 bytes 时，该值同时用于账号亲和与进程内 `conversationId` 复用。映射在 24 小时无活动后过期，服务重启后重新生成；未传、全空白或超长 header 则每个 `/v1/messages` 请求使用新的随机 UUID。
+Claude Code 会自动发送 `x-claude-code-session-id`，OpenCode、omp、Codex 也各有自己的会话头，服务按下面的顺序取第一个非空的：`x-claude-code-session-id` → `x-session-affinity` → `x-session-id`（OpenCode 的 `X-Session-Id` 与 omp 的通用头同名）→ `x-opencode-session` → `x-opencode-session-id` → `session-id` → `thread-id` → `session_id`。`/v1/responses` 另外在没有会话头时取请求体的 `prompt_cache_key`。服务会先去除首尾空白；非空且不超过 1024 bytes 时，该值同时用于账号亲和与进程内 `conversationId` 复用。映射在 24 小时无活动后过期，服务重启后重新生成；没有可用会话时每个请求使用新的随机 UUID。本服务前面不要再放会往这些头里写「每请求唯一 ID」的网关：每个值都会在进程里占一个会话映射，一天后才回收，占满后新的会话会收到 503。
 
 ### auto mode classifier 提示（Claude Code ≥ 2.1.278）
 
@@ -214,11 +214,11 @@ http://127.0.0.1:27890/health      # 健康检查
 - **池空返回 503**：账号池为空时直接返回 **503**，提示去管理页登录账号。
 - **额度优先级**：优先选择已知剩余额度为正的账号（Base + 生效中的试用 + 赠送包 + 加购包，与 runtime 实际可扣口径一致），以及允许透支但 Usage 尚为 Unknown 的账号；没有 ready preferred 账号时才使用已知 Overage；全部 ready 账号不可用时才回退到最早结束冷却的账号。已确认耗尽且不可透支的账号会被跳过。
 - **Usage 观测失败**：未开透支的账号需要先经 GetUsage 验证才会承接流量；查询失败时该账号本次请求跳过（不拖垮请求），只有池内再无任何可用账号时才如实返回 usage 错误，而不是误报“额度耗尽”。
-- **会话亲和 / 轮询**：有效 `x-claude-code-session-id` 在当前最高可用层内使用 rendezvous hash，尽量稳定落到同一账号；没有有效 session 时在该层 round-robin。优先级始终先于亲和性，因此高优先级账号恢复时可以接管请求。
+- **会话亲和 / 轮询**：有效会话 ID（请求头，或 `/v1/responses` 的 `prompt_cache_key`）在当前最高可用层内使用 rendezvous hash，尽量稳定落到同一账号；没有有效会话时在该层 round-robin。优先级始终先于亲和性，因此高优先级账号恢复时可以接管请求。
 - **发送前复核**：模型/profile 解析、令牌刷新等准备工作结束后，会在每次物理发送前重新验证 lease。账号失效或更高优先级账号变为 ready 时重新选号，且保持本次入站请求的同一个 `conversationId`。
 - **流前故障转移**：某账号请求失败（鉴权失效、配额/限流、上游 5xx、网络错误）时，自动切换账号重试；请求本身的问题（如 400 参数错误）则立即返回。**注意**：故障转移只发生在流开始前——一旦 SSE 开始下发数据，中途的上游错误只能如实透传。
 - **轻量冷却**：失败的账号会被短暂冷却（默认 60s）跳过；成功一次即清除冷却。后台还会定期复核已耗尽账号，以便额度恢复后重新参与选号。
-- **Conversation ID 生命周期**：同一有效 Claude Code session 在进程内复用一个 UUID；24 小时无活动且没有在途请求后清理。未传/无效 session 时每个入站请求随机生成 UUID，但该请求内的所有重试与 failover 仍保持不变。映射不写磁盘，进程重启后重置；最多保留 65,536 个 session，满额且无过期项可清理时仅新的 session 请求返回可重试 503，已有映射不受影响。
+- **Conversation ID 生命周期**：同一有效会话在进程内复用一个 UUID；24 小时无活动且没有在途请求后清理。没有可用会话时每个入站请求随机生成 UUID，但该请求内的所有重试与 failover 仍保持不变。映射不写磁盘，进程重启后重置；最多保留 65,536 个 session，满额且无过期项可清理时仅新的 session 请求返回可重试 503，已有映射不受影响。
 - **保活与并发**：后台持续刷新所有账号令牌；不对同 session 请求额外串行化，也不做单账号并发限制。
 
 ### 环境变量
@@ -281,6 +281,8 @@ Anthropic Messages API。支持 `stream: true`（SSE：`message_start` / `conten
 
 ### `POST /v1/responses`
 OpenAI Responses API 的**无状态子集**，面向 Codex CLI 等 Responses 客户端，与 Anthropic 的 `/v1/messages` 共享 `/v1` 命名空间（wire 路径互不相交），且共用账号池、failover 与 Kiro 翻译层。支持 `instructions`、`input`（字符串或 item 数组；item 的 `type` 可省略，即 OpenAI EasyInputMessage 形式）、`function` 工具与 `function_call` / `function_call_output` 历史回放、`input_image`、`reasoning.effort`、`max_output_tokens`；流式事件为 `response.created` → `output_item.added` / `*.delta` → `response.completed`。服务端工具（`web_search`、`file_search`、`code_interpreter`、`computer_use`、托管 `mcp` 等）在流开始前返回 400；接到 `/v1/responses` 的误配流量会提示改为 `…/v1`。`store:false` 与全量回放的做法即适配；`previous_response_id` 不支持。
+
+会话亲和与 `/v1/messages` 同一套规则：请求头里的会话 ID，或请求体的 `prompt_cache_key`（Codex 与 omp 的 `openai-responses` 都会发），让同一对话落在同一账号并复用同一个 Kiro 会话 ID，后续轮次才能命中后端按会话划分的提示缓存；两者都没有时每个请求各算一个新会话。发固定 `prompt_cache_key` 的客户端（比如所有对话共用系统提示词的哈希）会被并到同一个账号和同一个 Kiro 会话上，这类客户端应改用会话头。
 
 Codex CLI（`~/.codex/config.toml`）：
 

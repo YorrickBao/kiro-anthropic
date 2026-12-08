@@ -217,13 +217,50 @@ func (s *Server) Handler() http.Handler {
 type ctxKeyAccess struct{}
 
 const (
-	claudeCodeSessionIDHeader   = "x-claude-code-session-id"
-	maxClaudeCodeSessionIDBytes = 1024
+	claudeCodeSessionIDHeader = "x-claude-code-session-id"
+	maxSessionIDBytes         = 1024
 )
 
-func normalizeClaudeCodeSessionID(raw string) string {
+// sessionHeaders name the conversation a request belongs to, most specific
+// first. The runtime's prompt cache is scoped by conversation, so a client
+// that announces its conversation gets its earlier turns at the cached price
+// from the second request on, while one that does not is served a new
+// conversation every time.
+//
+//   - x-claude-code-session-id: Claude Code, and omp on the Anthropic protocol.
+//   - x-session-affinity, x-session-id: the session family OpenCode routes by
+//     (the parent of a subagent, the source of a fork), and omp's generic one.
+//   - x-opencode-session, x-opencode-session-id: OpenCode's own conversation.
+//   - session-id, thread-id, session_id: Codex (the last one is its older
+//     spelling).
+//
+// The value only names a conversation in this process, so a gateway in front
+// of this service must not forward a per-request id under any of these names:
+// each one would take a slot of the conversation registry for a day.
+var sessionHeaders = []string{
+	claudeCodeSessionIDHeader,
+	"x-session-affinity",
+	"x-session-id",
+	"x-opencode-session",
+	"x-opencode-session-id",
+	"session-id",
+	"thread-id",
+	"session_id",
+}
+
+// requestSessionID returns the conversation the client announced, or "".
+func requestSessionID(r *http.Request) string {
+	for _, name := range sessionHeaders {
+		if sessionID := normalizeSessionID(r.Header.Get(name)); sessionID != "" {
+			return sessionID
+		}
+	}
+	return ""
+}
+
+func normalizeSessionID(raw string) string {
 	sessionID := strings.TrimSpace(raw)
-	if sessionID == "" || len(sessionID) > maxClaudeCodeSessionIDBytes {
+	if sessionID == "" || len(sessionID) > maxSessionIDBytes {
 		return ""
 	}
 	return sessionID
@@ -234,6 +271,57 @@ type ctxKeyAccountAffinity struct{}
 func accountAffinityFrom(ctx context.Context) string {
 	affinity, _ := ctx.Value(ctxKeyAccountAffinity{}).(string)
 	return affinity
+}
+
+// sessionBinding is a request's place in the conversation its client
+// announced. The account affinity travels in the request from the moment the
+// binding is looked up; the conversation is pinned by pin, once the handler
+// has done the work that may outlive a cancelled client, and released by
+// close when the request ends, whichever way it ends.
+type sessionBinding struct {
+	sessionID      string
+	conversationID string
+	release        func() // releases the pin this request holds, once it holds one
+}
+
+// lookupSession binds r to sessionID, or returns a nil binding when the
+// client announced no session. A conversation that already exists is pinned
+// right away, so it cannot expire while the request is prepared.
+func (s *Server) lookupSession(r *http.Request, sessionID string) (*http.Request, *sessionBinding) {
+	if sessionID == "" {
+		return r, nil
+	}
+	binding := &sessionBinding{sessionID: sessionID}
+	binding.conversationID, binding.release, _ = s.conversations.AcquireExisting(sessionID)
+	return r.WithContext(context.WithValue(r.Context(), ctxKeyAccountAffinity{}, sessionID)), binding
+}
+
+// pin gives kreq the conversation's Kiro id. A session seen for the first
+// time gets its mapping here; a client that already went away gets none, and
+// the context's error is returned for it.
+func (b *sessionBinding) pin(ctx context.Context, s *Server, kreq *kiroRequest) error {
+	if b.release == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var err error
+		b.conversationID, b.release, err = s.conversations.Acquire(b.sessionID)
+		if err != nil {
+			return err
+		}
+	}
+	kreq.ConversationState.ConversationID = b.conversationID
+	return nil
+}
+
+// close releases the pin the binding holds. It does nothing on a nil binding
+// or when called again, so a handler defers it before knowing whether there
+// is a session at all, or which lookup ended up binding one.
+func (b *sessionBinding) close() {
+	if b != nil && b.release != nil {
+		b.release()
+		b.release = nil
+	}
 }
 
 // accessInfo carries request details that handlers attach for the access log.
@@ -1216,19 +1304,8 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, r, http.StatusUnauthorized, "authentication_error", "invalid api key")
 		return
 	}
-	sessionID := normalizeClaudeCodeSessionID(r.Header.Get(claudeCodeSessionIDHeader))
-	var (
-		conversationID      string
-		releaseConversation func()
-		conversationPinned  bool
-	)
-	if sessionID != "" {
-		r = r.WithContext(context.WithValue(r.Context(), ctxKeyAccountAffinity{}, sessionID))
-		conversationID, releaseConversation, conversationPinned = s.conversations.AcquireExisting(sessionID)
-		if conversationPinned {
-			defer releaseConversation()
-		}
-	}
+	r, session := s.lookupSession(r, requestSessionID(r))
+	defer session.close()
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, 32*1024*1024))
 	if err != nil {
@@ -1261,24 +1338,18 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, r, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
-	if sessionID != "" {
-		if !conversationPinned {
-			// Image fetching treats cancellation as a recoverable omission so request
-			// translation can still complete after the client has gone away. Do not
-			// let that path allocate a fresh 24-hour session mapping.
+	if session != nil {
+		if err := session.pin(r.Context(), s, kreq); err != nil {
+			// Image fetching treats cancellation as a recoverable omission so
+			// request translation can still complete after the client has gone
+			// away; such a client gets no 24-hour session mapping either.
 			if r.Context().Err() != nil {
 				noteCanceled(r.Context())
 				return
 			}
-			var acquireErr error
-			conversationID, releaseConversation, acquireErr = s.conversations.Acquire(sessionID)
-			if acquireErr != nil {
-				writeAnthropicError(w, r, http.StatusServiceUnavailable, "api_error", acquireErr.Error())
-				return
-			}
-			defer releaseConversation()
+			writeAnthropicError(w, r, http.StatusServiceUnavailable, "api_error", err.Error())
+			return
 		}
-		kreq.ConversationState.ConversationID = conversationID
 	}
 
 	// Effort, max output tokens, and the modelId itself are resolved per account

@@ -548,14 +548,21 @@ type capabilityEntry struct {
 	caps    accountCapabilities
 	fetched bool      // caps came from the service
 	nextAsk time.Time // earliest time to ask the service again
-	asking  chan struct{}
+	// forcedAsk is set while the backoff in nextAsk was left by a lookup that
+	// a model request forced (see capabilities), so one backoff period
+	// carries at most one of them.
+	forcedAsk bool
+	asking    chan struct{}
 }
 
 // capabilities returns the account's capabilities, asking the runtime when
 // the cache is cold or stale. A failed fetch keeps serving the last known
 // answer, or none at all (every model request then stays on
 // GenerateAssistantResponse, the engine's own fallback), so a control-plane
-// hiccup never fails a model request. Concurrent callers share one fetch.
+// hiccup never fails a model request. While nothing is known, a model request
+// does not wait out the backoff of a failed fetch: like the engine before a
+// session's first model call, it asks once more right away, once per backoff
+// period. Concurrent callers share one fetch.
 func (c *KiroClient) capabilities(ctx context.Context, token, key, region, arn string) accountCapabilities {
 	c.capsMu.Lock()
 	entry := c.caps[key]
@@ -563,8 +570,10 @@ func (c *KiroClient) capabilities(ctx context.Context, token, key, region, arn s
 		entry = &capabilityEntry{}
 		c.caps[key] = entry
 	}
+	forced := time.Now().Before(entry.nextAsk)
 	asking := entry.asking
-	if asking == nil && !time.Now().Before(entry.nextAsk) {
+	if asking == nil && (!forced || !entry.fetched && !entry.forcedAsk) {
+		entry.forcedAsk = forced
 		asking = make(chan struct{})
 		entry.asking = asking
 		go c.refreshCapabilities(entry, asking, region, token, arn)
@@ -620,12 +629,15 @@ func capabilityKey(accountID, arn string) string {
 
 // forgetCapabilities schedules the next capability lookup for key to ask the
 // service again as soon as nothing is known yet. It runs after a credential
-// refresh, which may have been prompted by the lookup itself.
+// refresh, which may have been prompted by the lookup itself. The next lookup
+// is a fresh one, so this also frees the retry: a forced lookup still in
+// flight must not spend it on the backoff its own failure leaves behind.
 func (c *KiroClient) forgetCapabilities(key string) {
 	c.capsMu.Lock()
 	defer c.capsMu.Unlock()
 	if entry := c.caps[key]; entry != nil && !entry.fetched {
 		entry.nextAsk = time.Time{}
+		entry.forcedAsk = false
 	}
 }
 

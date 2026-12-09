@@ -747,14 +747,110 @@ func TestFailedCapabilityLookupKeepsModelRequestsOnTheLegacyPath(t *testing.T) {
 	assert.Equal(t, 1, lookups)
 	assert.Equal(t, 0, create)
 
-	// The failed lookup is not repeated at once.
+	// Like the engine before a session's first model call, the next request
+	// asks once more instead of waiting out the backoff.
 	_ = sendAndCollect(t, c, creds, kreq)
-	assert.Equal(t, 1, lookups, "backoff after a failure")
+	assert.Equal(t, 2, lookups, "one forced lookup per backoff period")
+	_ = sendAndCollect(t, c, creds, kreq)
+	assert.Equal(t, 2, lookups, "the forced lookup is not repeated")
+	assert.Equal(t, 0, create)
 
-	// A credential refresh clears the backoff while nothing is known.
+	// A credential refresh clears the backoff while nothing is known, and
+	// the lookup it frees is a fresh one: the backoff it leaves carries a
+	// retry again.
 	c.forgetCapabilities(capabilityKey(creds.accountID(), "arn:x"))
 	_ = sendAndCollect(t, c, creds, kreq)
-	assert.Equal(t, 2, lookups)
+	assert.Equal(t, 3, lookups)
+	_ = sendAndCollect(t, c, creds, kreq)
+	assert.Equal(t, 4, lookups)
+	_ = sendAndCollect(t, c, creds, kreq)
+	assert.Equal(t, 4, lookups)
+	_ = sendAndCollect(t, c, creds, kreq)
+	assert.Equal(t, 4, lookups)
+
+	// The same holds once the backoff lapses on its own: the lookup that
+	// follows is a fresh one too.
+	c.capsMu.Lock()
+	c.caps[capabilityKey(creds.accountID(), "arn:x")].nextAsk = time.Time{}
+	c.capsMu.Unlock()
+	_ = sendAndCollect(t, c, creds, kreq)
+	assert.Equal(t, 5, lookups)
+	_ = sendAndCollect(t, c, creds, kreq)
+	assert.Equal(t, 6, lookups)
+	_ = sendAndCollect(t, c, creds, kreq)
+	assert.Equal(t, 6, lookups)
+}
+
+func TestCredentialRefreshFreesTheRetryOfAnInFlightLookup(t *testing.T) {
+	// A forced lookup that is still running when a credential refresh clears
+	// the backoff must not spend the retry when it then fails.
+	var lookups atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if requestTarget(req) != "KiroRuntimeService.GetFeatureConfiguration" {
+			return nil, fmt.Errorf("unexpected call %s", req.URL)
+		}
+		if lookups.Add(1) == 2 {
+			close(entered)
+			<-release
+		}
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(`{}`)), Header: http.Header{}}, nil
+	})
+	c := NewKiroClient(&http.Client{Transport: rt})
+	ctx := context.Background()
+	key := capabilityKey("acc", "arn:x")
+
+	c.capabilities(ctx, "tok", key, "us-east-1", "arn:x")
+	inFlight := make(chan struct{})
+	go func() {
+		defer close(inFlight)
+		c.capabilities(ctx, "tok", key, "us-east-1", "arn:x")
+	}()
+	<-entered
+
+	// The refresh lands while the forced lookup is still running.
+	c.forgetCapabilities(key)
+	close(release)
+	<-inFlight
+
+	c.capabilities(ctx, "tok", key, "us-east-1", "arn:x")
+	assert.Equal(t, int32(3), lookups.Load(), "the lookup after the refresh is not held back")
+}
+
+func TestForcedCapabilityLookupMovesTheNextModelRequestToCreateResponse(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch requestTarget(req) {
+		case "KiroRuntimeService.GetFeatureConfiguration":
+			if fail.Load() {
+				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader(`{}`)), Header: http.Header{}}, nil
+			}
+			return featureConfigResponse(true), nil
+		case "KiroRuntimeService.GenerateAssistantResponse":
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(
+				esFrame(append(esStringHeader(":message-type", "event"), esStringHeader(":event-type", "assistantResponseEvent")...), []byte(`{"content":"legacy"}`)))), Header: http.Header{}}, nil
+		case "":
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(bytes.NewReader(
+				concatFrames(contentFrame("create"), metadataFrame("END_TURN"))))}, nil
+		}
+		return nil, fmt.Errorf("unexpected call %s", req.URL)
+	})
+	c := NewKiroClient(&http.Client{Transport: rt})
+	creds := fakeListCreds{token: "tok", region: "us-east-1", arn: "arn:x"}
+	kreq, err := buildKiroRequest(&Config{}, &anthropicRequest{Model: "claude-sonnet-5", Messages: []anthropicMessage{
+		{Role: "user", Content: json.RawMessage(`"hi"`)},
+	}})
+	require.NoError(t, err)
+
+	// Nothing known yet: the legacy path.
+	assert.Equal(t, []kiroEvent{{Kind: evText, Text: "legacy"}}, sendAndCollect(t, c, creds, kreq))
+
+	// The runtime is back: the next model request asks again without the
+	// backoff in between and takes the armed path.
+	fail.Store(false)
+	assert.Equal(t, []kiroEvent{{Kind: evText, Text: "create"}, {Kind: evMetadata, StopReason: "END_TURN"}},
+		sendAndCollect(t, c, creds, kreq))
 }
 
 func TestAccountsSharingAProfileKeepTheirOwnRouting(t *testing.T) {

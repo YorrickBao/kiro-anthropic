@@ -103,6 +103,33 @@ func TestCreateResponseRequestBodyMediaAndDocumentParts(t *testing.T) {
 		string(wire.Input[0].Content))
 }
 
+// A picture a tool returned leaves its tool result, which is text only, and
+// follows the tool outputs as the turn's own input. Dropped, the picture goes
+// and the result says it was omitted.
+func TestCreateResponseToolResultImage(t *testing.T) {
+	areq := &anthropicRequest{Model: "gpt-6-luna", Messages: []anthropicMessage{
+		{Role: "user", Content: json.RawMessage(`"look"`)},
+		{Role: "assistant", Content: json.RawMessage(`[{"type":"tool_use","id":"toolu_1","name":"read","input":{"path":"shot.png"}}]`)},
+		{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"1 2"},{"type":"image","data":"aW1n","media_type":"image/png"}]}]`)},
+	}}
+	kreq, err := buildKiroRequest(&Config{}, areq)
+	require.NoError(t, err)
+
+	wire := buildResponsesRequest(kreq, responsesOptions{})
+	require.Len(t, wire.Input, 4)
+	assert.Equal(t, createResponseFunctionCallOutput{Type: "function_call_output", CallID: "toolu_1",
+		Output: "1 2\n" + toolImageAttached}, wire.Input[2])
+	assert.Equal(t, createResponseMessage{Role: "user", Content: []any{
+		createResponseImagePart{Type: "input_image", ImageURL: "data:image/png;base64,aW1n"},
+	}}, wire.Input[3])
+
+	dropToolImages(kreq)
+	wire = buildResponsesRequest(kreq, responsesOptions{})
+	require.Len(t, wire.Input, 3)
+	assert.Equal(t, createResponseFunctionCallOutput{Type: "function_call_output", CallID: "toolu_1",
+		Output: "1 2\n" + toolImageOmitted}, wire.Input[2])
+}
+
 func TestCreateResponseRequestBodyToolResultStatus(t *testing.T) {
 	build := func(block string) string {
 		areq := &anthropicRequest{Model: "claude-sonnet-5", Messages: []anthropicMessage{

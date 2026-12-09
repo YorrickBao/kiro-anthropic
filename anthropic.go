@@ -107,6 +107,10 @@ type anthropicContentBlock struct {
 	// redacted_thinking
 	Data string `json:"data,omitempty"`
 
+	// image: a picture inside a tool_result may come in the flat
+	// {data, media_type} form instead of a source.
+	MediaType string `json:"media_type,omitempty"`
+
 	Source *anthropicImageSource `json:"source,omitempty"`
 
 	// document
@@ -700,6 +704,7 @@ func convertMessage(m anthropicMessage, modelID string) (kiroMessage, error) {
 	var toolResults []kiroToolResult
 	var images []kiroImage
 	var documents []kiroDocument
+	var toolImages []kiroImage
 	var hasCacheBreakpoint bool
 	for _, b := range blocks {
 		if b.CacheControl != nil {
@@ -709,7 +714,9 @@ func convertMessage(m anthropicMessage, modelID string) (kiroMessage, error) {
 		case "text":
 			text.WriteString(b.Text)
 		case "tool_result":
-			toolResults = append(toolResults, convertToolResult(b))
+			tr, imgs := convertToolResult(b)
+			toolResults = append(toolResults, tr)
+			toolImages = append(toolImages, imgs...)
 		case "image":
 			if img, ok := convertImage(b); ok {
 				images = append(images, img)
@@ -741,14 +748,29 @@ func convertMessage(m anthropicMessage, modelID string) (kiroMessage, error) {
 		// A tool-result turn often has no text; CreateResponse renders it as
 		// the tool outputs alone.
 	}
+	if len(toolImages) > 0 {
+		um.ToolImages = toolImages
+	}
 	if um.Content == "" && len(toolResults) == 0 && len(images) == 0 && len(documents) == 0 {
 		um.Content = " "
 	}
 	return kiroMessage{UserInputMessage: um}, nil
 }
 
-// convertToolResult maps an Anthropic tool_result block to a Kiro tool result.
-func convertToolResult(b anthropicContentBlock) kiroToolResult {
+// What a tool result says in the place of a picture it returned: attached
+// while the picture rides on to the user message, omitted once it is dropped.
+// A tool result is a list of parts, so the notes need no padding of their own.
+const (
+	toolImageAttached = "[image attached]"
+	toolImageOmitted  = "[image omitted]"
+)
+
+// convertToolResult maps an Anthropic tool_result block to a Kiro tool result
+// and hands back the pictures the tool returned. A tool result is text only on
+// Kiro, so a picture does not stay inside one: the caller attaches it to the
+// user message, where the model does get to see it, and the result says so in
+// its place. A picture that cannot be read is noted as omitted instead.
+func convertToolResult(b anthropicContentBlock) (kiroToolResult, []kiroImage) {
 	status := "success"
 	if b.IsError {
 		status = "error"
@@ -758,21 +780,29 @@ func convertToolResult(b anthropicContentBlock) kiroToolResult {
 	// tool_result content may be a string or an array of blocks.
 	if len(b.Content) == 0 {
 		tr.Content = []kiroToolResultContent{{Text: ""}}
-		return tr
+		return tr, nil
 	}
 	var s string
 	if err := json.Unmarshal(b.Content, &s); err == nil {
 		tr.Content = []kiroToolResultContent{{Text: s}}
-		return tr
+		return tr, nil
 	}
 	var blocks []anthropicContentBlock
 	if err := json.Unmarshal(b.Content, &blocks); err == nil {
+		var images []kiroImage
 		for _, cb := range blocks {
 			switch cb.Type {
 			case "text":
 				tr.Content = append(tr.Content, kiroToolResultContent{Text: cb.Text})
+			case "image":
+				if img, ok := toolResultImage(cb); ok {
+					images = append(images, img)
+					tr.Content = append(tr.Content, kiroToolResultContent{Text: toolImageAttached})
+				} else {
+					tr.Content = append(tr.Content, kiroToolResultContent{Text: "[unsupported image omitted]"})
+				}
 			default:
-				// Represent non-text result blocks as JSON so nothing is lost.
+				// Other non-text result blocks are kept as JSON so nothing is lost.
 				raw, _ := json.Marshal(cb)
 				tr.Content = append(tr.Content, kiroToolResultContent{JSON: raw})
 			}
@@ -780,11 +810,51 @@ func convertToolResult(b anthropicContentBlock) kiroToolResult {
 		if len(tr.Content) == 0 {
 			tr.Content = []kiroToolResultContent{{Text: ""}}
 		}
-		return tr
+		return tr, images
 	}
 	// Fallback: store the raw JSON.
 	tr.Content = []kiroToolResultContent{{JSON: b.Content}}
-	return tr
+	return tr, nil
+}
+
+// toolResultImage reads a picture inside a tool result. It is either a regular
+// image block or the flat {data, media_type} form some clients send.
+func toolResultImage(cb anthropicContentBlock) (kiroImage, bool) {
+	if cb.Source == nil && cb.Data != "" {
+		cb.Source = &anthropicImageSource{Type: "base64", MediaType: cb.MediaType, Data: cb.Data}
+	}
+	return convertImage(cb)
+}
+
+// dropToolImages removes the pictures tools returned from a request and has
+// their tool results say they were omitted instead. The runtime rejects a whole
+// request that carries an image to a model without image input ("Model does not
+// support image modality"), and what a tool happened to return must not cost
+// the turn.
+func dropToolImages(kreq *kiroRequest) {
+	for i := range kreq.ConversationState.History {
+		omitToolImages(kreq.ConversationState.History[i].UserInputMessage)
+	}
+	omitToolImages(kreq.ConversationState.CurrentMessage.UserInputMessage)
+}
+
+func omitToolImages(um *kiroUserInputMessage) {
+	if um == nil || len(um.ToolImages) == 0 {
+		return
+	}
+	um.ToolImages = nil
+	ctx := um.UserInputMessageContext
+	if ctx == nil {
+		return
+	}
+	for i := range ctx.ToolResults {
+		content := ctx.ToolResults[i].Content
+		for j := range content {
+			if content[j].Text == toolImageAttached {
+				content[j].Text = toolImageOmitted
+			}
+		}
+	}
 }
 
 // stripReasoningFromHistory removes reasoningContent from every assistant turn

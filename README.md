@@ -53,7 +53,7 @@
 - **Anthropic Messages API** `POST /v1/messages`，支持**流式（SSE）**与**非流式**。
 - **OpenAI Responses API** `POST /v1/responses`（无状态子集）：Codex CLI 等 Responses 客户端直接接入，支持流式 / 非流式、`function` 工具闭环、图片输入与 effort，详见 [API 端点](#post-v1responses)。
 - **工具调用 / 函数调用**：完整的 `tools` → `tool_use` → `tool_result` 多轮闭环。
-- **图片输入**：`png` / `jpeg` / `gif` / `webp`（已实测可正常识图）。支持 base64，也支持远程 `url`（下载后内联为 base64，带 SSRF 防护、15s 超时与 10MB 上限）。
+- **图片输入**：`png` / `jpeg` / `gif` / `webp`（已实测可正常识图）。支持 base64，也支持远程 `url`（下载后内联为 base64，带 SSRF 防护、15s 超时与 10MB 上限）；`tool_result` 里的图片在当前轮、模型支持识图时同样下发。
 - **文档输入**：user 消息中的 `document` 块（base64，`application/pdf` / `text/plain` / `text/markdown` / `text/csv` 等）会转发给后端：`/v1/responses` 下映射为 `input_file` part（`filename` + data URL），`GenerateAssistantResponse` 下映射为 Kiro 的 `documents` 字段；`text` source 自动重编码为 base64；不支持的 media type 留 `[unsupported document omitted]` 提示。文档名由 `title` 清洗而来（去掉扩展名、其余非法字符换成 `-`），与 kiro-cli 相同。**能否读到内容取决于模型和类型**：不支持的模型，后端要么回 400（`Unsupported file type` / `document_model_not_supported`），要么收下却不交给模型（2026-12-08 实测：`grok-4.7` 能读 PDF；`kimi-k3` 报 400；`glm-5`、`deepseek-3.2` 看不到文件；纯文本 `txt` 连 `grok-4.7` 也读不到）。线形与 kiro-cli 引擎一致，这是后端侧行为。
 - **提示缓存**：后端的前缀缓存按会话（`kiro:conversation_id`）划分：同一会话里之前发过的输入，后续请求按折扣计费，换一个会话 ID 就全价；只有部分模型有这个折扣（实测表见[提示缓存](#提示缓存按会话)）。所以多轮对话要带上会话（见下面的「会话亲和」），否则每个请求都是新会话。`POST /v1/responses` 下不需要断点，请求里的 `cache_control` 会被忽略；回退到 `GenerateAssistantResponse` 的账号才会把 `cache_control` 断点翻译成 `cachePoint`（`{"type":"default"}`）。
 - **系统提示词**：`system` 注入为历史首组 user/assistant 消息下发（实测 Kiro runtime 至今仍拒绝顶层 `systemPrompt` 字段，400 "Improperly formed request"）。
@@ -300,6 +300,7 @@ http://127.0.0.1:27890/health      # 健康检查
 - 支持 user 消息中的图片：`png` / `jpeg` / `gif` / `webp`。
 - Anthropic 的 `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}` 在 `/v1/responses` 下映射为 `input_image` part（data URL），在 `GenerateAssistantResponse` 下映射为 Kiro 的 `images:[{"format":"png","source":{"bytes":"..."}}]`。
 - **远程 URL 图片**：`{"type":"image","source":{"type":"url","url":"https://..."}}` 会在翻译前被下载并内联成 base64（Kiro 只接受内联字节）。下载走与其他出站请求相同的代理，并有多重护栏：仅允许 `http`/`https`、拒绝解析到环回/内网/链路本地地址的主机（SSRF 防护）、单张 15s 超时、10MB 上限、按响应 `Content-Type` 校验为上述四种图片类型之一。任一护栏不通过时该图片被跳过（下游留 `[unsupported image omitted]` 提示），不会中断整个请求。
+- **`tool_result` 里的图片**：Kiro 的工具结果只带文本，所以图片会从 `tool_result` 里取出来，作为紧随工具输出的一条 user 图片消息下发（`/v1/responses` 下为 `input_image` part，`GenerateAssistantResponse` 下挂在该条 user 消息的 `images` 上），工具输出里留 `[image attached]` 占位。两种写法都认：Anthropic 的 `{"type":"image","source":{...}}` 与 AI SDK（ZCode）的扁平写法 `{"type":"image","data":"...","media_type":"image/png"}`。**只在当前轮、且模型支持图片输入时**下发：模型只收文本（`supportedInputTypes` 不含 `IMAGE`，如 `deepseek-3.2`、`glm-5`）时留 `[image omitted]`，否则后端会整单拒绝（`Model does not support image modality`）；该轮进入历史后同样替换为占位。线形与 kiro-cli 3.9.0 一致（2026-12-09 抓包）：它的 `read_file` 读图也是 `function_call_output` 只带一段文字描述，图片作为紧随其后的 user `input_image` 消息；区别在于 kiro-cli 会在同一会话的历史里继续回放图片，本服务按既有策略在历史里替换为占位。
 
 ---
 
@@ -410,7 +411,7 @@ providers:
 ## 限制
 
 - **网络搜索不支持**：Anthropic 的 `web_search` 是服务端工具，而 Kiro 的 web 搜索是客户端工具、runtime 无对应服务端接口，无法直接映射（客户端会报 “web search not supported”）。`/v1/responses` 对这类服务端工具（`web_search` / `file_search` / `code_interpreter` / `computer_use` / 托管 `mcp` 等）在流开始前返回 400 并提示移除；omp 的 web_search 为客户端本地工具，不受影响。
-- **图片**：支持 base64 与远程 `url`（URL 会下载后内联，受 SSRF/超时/大小/类型护栏约束，不通过则跳过并留 `[unsupported image omitted]` 提示）；`tool_result` 里的图片不转发。
+- **图片**：支持 base64 与远程 `url`（URL 会下载后内联，受 SSRF/超时/大小/类型护栏约束，不通过则跳过并留 `[unsupported image omitted]` 提示）；`tool_result` 里的图片只在当前轮、且模型支持图片输入时下发（见[图片](#图片)）。`/v1/responses` 端点 `function_call_output` 里的 `input_image` 不做同样处理，仍按原样 JSON 文本下发。
 - **采样参数**：`temperature` / `top_p` / `top_k` 不透传（Opus 4.7+ 本身也不支持）。
 - **usage 为估算**：返回的 `input_tokens` / `output_tokens` 是基于字符数的粗略估算（非精确计费值）。Kiro 后端只提供上下文占用百分比与 credit 计费，不提供真实 token 计数，故无法返回精确值。
 - **stop_reason**：取自 Kiro 结束事件的权威值（`/v1/responses` 的 `response.completed` / `response.incomplete`；回退通道为 `metadataEvent.stopReason`），映射为 Anthropic 的 `end_turn` / `tool_use` / `max_tokens`。由于后端不强制 `max_tokens`，`max_tokens` 实际极少出现。

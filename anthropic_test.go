@@ -342,31 +342,52 @@ func TestExtractText(t *testing.T) {
 
 func TestConvertToolResult(t *testing.T) {
 	// string content
-	tr := convertToolResult(anthropicContentBlock{Type: "tool_result", ToolUseID: "t1",
+	tr, images := convertToolResult(anthropicContentBlock{Type: "tool_result", ToolUseID: "t1",
 		Content: json.RawMessage(`"result text"`)})
 	assert.Equal(t, "t1", tr.ToolUseID)
 	assert.Equal(t, "success", tr.Status)
 	require.Len(t, tr.Content, 1)
 	assert.Equal(t, "result text", tr.Content[0].Text)
+	assert.Empty(t, images)
 
 	// error flag
-	tr = convertToolResult(anthropicContentBlock{Type: "tool_result", ToolUseID: "t2",
+	tr, _ = convertToolResult(anthropicContentBlock{Type: "tool_result", ToolUseID: "t2",
 		IsError: true, Content: json.RawMessage(`"boom"`)})
 	assert.Equal(t, "error", tr.Status, "is_error should map to error status")
 
 	// array of text blocks
-	tr = convertToolResult(anthropicContentBlock{Type: "tool_result", ToolUseID: "t3",
+	tr, _ = convertToolResult(anthropicContentBlock{Type: "tool_result", ToolUseID: "t3",
 		Content: json.RawMessage(`[{"type":"text","text":"x"}]`)})
 	require.Len(t, tr.Content, 1)
 	assert.Equal(t, "x", tr.Content[0].Text)
 
-	// array with a non-text block -> preserved as JSON, not dropped
-	tr = convertToolResult(anthropicContentBlock{Type: "tool_result", ToolUseID: "t4",
-		Content: json.RawMessage(`[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QQ=="}}]`)})
+	// A picture leaves the text-only result for the caller, in either form a
+	// client sends it, and the result notes it in place.
+	for _, content := range []string{
+		`[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"QQ=="}}]`,
+		`[{"type":"image","data":"QQ==","media_type":"image/png"}]`,
+	} {
+		tr, images := convertToolResult(anthropicContentBlock{Type: "tool_result", ToolUseID: "t4",
+			Content: json.RawMessage(content)})
+		require.Len(t, images, 1, content)
+		assert.Equal(t, kiroImage{Format: "png", Source: kiroImageSource{Bytes: "QQ=="}}, images[0], content)
+		require.Len(t, tr.Content, 1, content)
+		assert.Equal(t, toolImageAttached, tr.Content[0].Text, content)
+	}
+
+	// a picture that cannot be read is omitted
+	tr, images = convertToolResult(anthropicContentBlock{Type: "tool_result", ToolUseID: "t5",
+		Content: json.RawMessage(`[{"type":"image","source":{"type":"base64","media_type":"image/bmp","data":"QQ=="}}]`)})
+	assert.Empty(t, images)
+	require.Len(t, tr.Content, 1)
+	assert.Equal(t, "[unsupported image omitted]", tr.Content[0].Text)
+
+	// other non-text blocks -> preserved as JSON, not dropped
+	tr, _ = convertToolResult(anthropicContentBlock{Type: "tool_result", ToolUseID: "t6",
+		Content: json.RawMessage(`[{"type":"json","value":1}]`)})
 	require.Len(t, tr.Content, 1)
 	assert.Empty(t, tr.Content[0].Text)
-	assert.NotEmpty(t, tr.Content[0].JSON)
-	assert.Contains(t, string(tr.Content[0].JSON), "image")
+	assert.Contains(t, string(tr.Content[0].JSON), "json")
 }
 
 func TestBuildKiroRequestBasic(t *testing.T) {

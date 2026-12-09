@@ -1517,6 +1517,11 @@ func (s *Server) openStream(ctx context.Context, kreq *kiroRequest, areq *anthro
 		if hasInfo {
 			applyFieldsForModel(next, info, reqEffort, reqMaxTokens)
 		}
+		// A picture a tool returned only goes to a model known to take images;
+		// the runtime would reject the whole request otherwise.
+		if !hasInfo || !info.acceptsImages() {
+			dropToolImages(next)
+		}
 		if reasoningStripped {
 			stripReasoningFromHistory(next)
 		}

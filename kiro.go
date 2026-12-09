@@ -47,7 +47,11 @@ type kiroUserInputMessage struct {
 	UserInputMessageContext *kiroUserInputMessageContext `json:"userInputMessageContext,omitempty"`
 	Images                  []kiroImage                  `json:"images,omitempty"`
 	Documents               []kiroDocument               `json:"documents,omitempty"`
-	CachePoint              *kiroCachePoint              `json:"cachePoint,omitempty"`
+	// ToolImages are the pictures tools returned, lifted out of their tool
+	// results, which carry text only. Not serialized: each channel decides
+	// whether it can show them to the model.
+	ToolImages []kiroImage     `json:"-"`
+	CachePoint *kiroCachePoint `json:"cachePoint,omitempty"`
 }
 
 // kiroImage is a CodeWhisperer ImageBlock. Over AWS JSON 1.0 the source bytes
@@ -405,6 +409,8 @@ type legacyRequestBody struct {
 // sendGenerateAssistantResponse issues one GenerateAssistantResponse attempt.
 // A non-2xx response is returned as a *kiroHTTPError.
 func (c *KiroClient) sendGenerateAssistantResponse(ctx context.Context, region, token string, req *kiroRequest, beforeSend func() error) (*kiroStream, error) {
+	// Pictures tools returned ride on their user message here.
+	attachToolImages(req)
 	payload, err := json.Marshal(legacyRequestBody{
 		ConversationState:            req.ConversationState,
 		ProfileArn:                   req.ProfileArn,
@@ -446,6 +452,23 @@ func (c *KiroClient) sendGenerateAssistantResponse(ctx context.Context, region, 
 		return nil, responsesHTTPError(resp.StatusCode, body)
 	}
 	return &kiroStream{src: newAWSEventSource(resp)}, nil
+}
+
+// attachToolImages moves the pictures tools returned onto their user message,
+// the only place this operation carries images.
+func attachToolImages(req *kiroRequest) {
+	for i := range req.ConversationState.History {
+		attachToolImagesTo(req.ConversationState.History[i].UserInputMessage)
+	}
+	attachToolImagesTo(req.ConversationState.CurrentMessage.UserInputMessage)
+}
+
+func attachToolImagesTo(um *kiroUserInputMessage) {
+	if um == nil || len(um.ToolImages) == 0 {
+		return
+	}
+	um.Images = append(um.Images, um.ToolImages...)
+	um.ToolImages = nil
 }
 
 // primeUntil buffers events until ready accepts one, an error/EOF arrives, or
@@ -704,6 +727,16 @@ type kiroModelInfo struct {
 		MaximumCacheCheckpointsPerRequest int  `json:"maximumCacheCheckpointsPerRequest,omitempty"`
 		MinimumTokensPerCacheCheckpoint   int  `json:"minimumTokensPerCacheCheckpoint,omitempty"`
 	} `json:"promptCaching,omitempty"`
+}
+
+// acceptsImages reports whether the model lists IMAGE among its input types.
+func (m kiroModelInfo) acceptsImages() bool {
+	for _, t := range m.SupportedInputTypes {
+		if strings.EqualFold(strings.TrimSpace(t), "IMAGE") {
+			return true
+		}
+	}
+	return false
 }
 
 // maxTokensRange reports the [min, max] the model accepts for the additional

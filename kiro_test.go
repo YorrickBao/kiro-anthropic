@@ -340,3 +340,10 @@ func TestListModelsRealCaptureShape(t *testing.T) {
 	assert.True(t, models[0].Default, "object defaultModel flags the auto entry")
 	assert.False(t, models[1].Default)
 }
+
+func TestKiroModelInfoAcceptsImages(t *testing.T) {
+	assert.True(t, kiroModelInfo{SupportedInputTypes: []string{"TEXT", "IMAGE"}}.acceptsImages())
+	assert.True(t, kiroModelInfo{SupportedInputTypes: []string{" image "}}.acceptsImages())
+	assert.False(t, kiroModelInfo{SupportedInputTypes: []string{"TEXT"}}.acceptsImages())
+	assert.False(t, kiroModelInfo{}.acceptsImages())
+}

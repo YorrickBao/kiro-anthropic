@@ -255,17 +255,25 @@ func appendResponsesMessage(out *[]any, m *kiroMessage) {
 				})
 			}
 		}
-		if len(um.Images) == 0 && len(um.Documents) == 0 {
+		if len(um.Images) == 0 && len(um.Documents) == 0 && len(um.ToolImages) == 0 {
 			if um.Content != "" {
 				*out = append(*out, createResponseMessage{Role: "user", Content: um.Content})
 			}
 			return
 		}
-		parts := make([]any, 0, 1+len(um.Images)+len(um.Documents))
+		parts := make([]any, 0, 1+len(um.Images)+len(um.Documents)+len(um.ToolImages))
 		if um.Content != "" {
 			parts = append(parts, createResponseTextPart{Type: "input_text", Text: um.Content})
 		}
 		for _, img := range um.Images {
+			parts = append(parts, createResponseImagePart{
+				Type:     "input_image",
+				ImageURL: "data:image/" + strings.ToLower(img.Format) + ";base64," + img.Source.Bytes,
+			})
+		}
+		// A picture a tool returned follows the tool outputs as the turn's own
+		// input: a function_call_output carries text only.
+		for _, img := range um.ToolImages {
 			parts = append(parts, createResponseImagePart{
 				Type:     "input_image",
 				ImageURL: "data:image/" + strings.ToLower(img.Format) + ";base64," + img.Source.Bytes,

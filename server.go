@@ -1219,6 +1219,19 @@ func (s *Server) invalidateModels(id string) {
 	s.modelsMu.Unlock()
 }
 
+// lastGoodModels returns an account's most recent successfully fetched list
+// whatever its age, for routing while a fresh fetch is failing. ok is false
+// once nothing is cached for this revision, including after invalidateModels.
+func (s *Server) lastGoodModels(id string, revision uint64) ([]kiroModelInfo, bool) {
+	s.modelsMu.Lock()
+	defer s.modelsMu.Unlock()
+	last, ok := s.modelsCache[id]
+	if !ok || last.revision != revision {
+		return nil, false
+	}
+	return last.models, true
+}
+
 // modelInfo returns the cached info for a model id from any account. Used to
 // clamp effort/max_tokens on outgoing requests.
 func (s *Server) modelInfo(ctx context.Context, modelID string) (kiroModelInfo, bool) {
@@ -1368,6 +1381,10 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 			writeAnthropicError(w, r, http.StatusBadRequest, "invalid_request_error", err.Error())
 			return
 		}
+		if errors.Is(err, errModelListUnavailable) {
+			writeAnthropicError(w, r, http.StatusServiceUnavailable, "api_error", err.Error())
+			return
+		}
 		status, errType := mapUpstreamError(err)
 		writeAnthropicError(w, r, status, errType, err.Error())
 		return
@@ -1412,6 +1429,12 @@ var errAccountPoolDepleted = &kiroHTTPError{
 // fetched and none serves the requested model. Mapped to 400 so the client
 // knows the model is the problem, not account availability.
 var errModelUnavailable = fmt.Errorf("requested model is not available on any account")
+
+// errModelListUnavailable is returned when no account's model list could be
+// fetched or was ever cached, and the request names no concrete model ("auto"
+// or empty). Mapped to 503: the control plane is the problem, and a retry
+// once it is back succeeds.
+var errModelListUnavailable = fmt.Errorf("cannot resolve the model without a model list; retry later or name a concrete model id")
 
 var (
 	errLeaseInvalid             = errors.New("account lease changed before runtime send")
@@ -1569,11 +1592,28 @@ dispatch:
 				lastErr = merr
 				continue dispatch
 			case merr != nil || len(models) == 0:
-				// Can't determine this account's list (cold/network): fall back to
-				// the static id guess, and — when the global model cache knows its
-				// schema — still apply effort/max_tokens so a transient fetch
-				// failure can't silently drop them (the pre-routing behavior).
+				// Can't determine this account's list right now. Its last good
+				// list, however old, still resolves the model. Without one, the
+				// static id guess applies, and when the global model cache knows
+				// its schema effort/max_tokens are still applied so a transient
+				// fetch failure can't silently drop them (the pre-routing
+				// behavior).
+				if last, ok := s.lastGoodModels(creds.id, creds.revision); ok {
+					r, mi, served := resolveModel(areq.Model, last)
+					if !served {
+						modelSkipped = true
+						continue
+					}
+					resolved, info, hasInfo = r, mi, true
+					break
+				}
 				resolved = mapModel(areq.Model)
+				if resolved == "auto" {
+					// "auto" names no model the runtime serves by itself;
+					// another account may still have a list.
+					lastErr = errModelListUnavailable
+					continue
+				}
 				if mi, ok := s.modelInfo(ctx, resolved); ok {
 					info, hasInfo = mi, true
 				} else {

@@ -20,7 +20,8 @@ func TestMapModel(t *testing.T) {
 		"claude-opus-4-8-20260101":   "claude-opus-4.8", // keyword: opus
 		"claude-3-5-sonnet-20241022": "claude-sonnet-4.5",
 		"claude-3-5-haiku-latest":    "claude-haiku-4.5",
-		"gpt-4o":                     "auto",           // unknown, no keyword, no dot
+		"gpt-4o":                     "gpt-4o", // unknown: sent as named
+		"kimi-k3":                    "kimi-k3",
 		"some-model-1.2":             "some-model-1.2", // dotted -> passthrough
 		"glm-5":                      "glm-5",
 	}

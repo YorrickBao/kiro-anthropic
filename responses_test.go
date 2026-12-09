@@ -129,6 +129,17 @@ func TestResponsesFunctionToolsAccepted(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }
 
+func TestResponsesModelListUnavailableReturns503(t *testing.T) {
+	rt := newFakeRuntime(t)
+	rt.modelsError["Bearer a"] = true
+	s := serverWithPool(t, rt, "a")
+
+	rec := responsesPost(t, s, "/v1/responses", map[string]any{"model": "auto", "input": "hi"})
+	// Nothing is invented and sent: the client is asked to retry.
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Empty(t, rt.sentModels)
+}
+
 func TestResponsesRejectsNonPost(t *testing.T) {
 	s := NewServer(&Config{}, &http.Client{})
 	req := httptest.NewRequest(http.MethodGet, "/v1/responses", nil)

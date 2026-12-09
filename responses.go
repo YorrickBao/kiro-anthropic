@@ -900,6 +900,9 @@ func mapUpstreamResponsesError(err error) (int, string) {
 	if errors.Is(err, errModelUnavailable) {
 		return http.StatusBadRequest, "invalid_request_error"
 	}
+	if errors.Is(err, errModelListUnavailable) {
+		return http.StatusServiceUnavailable, "api_error"
+	}
 	status, errType := mapUpstreamError(err)
 	return status, responsesErrorCode(status, errType, err.Error())
 }

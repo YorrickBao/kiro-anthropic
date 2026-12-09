@@ -1291,6 +1291,110 @@ func TestOpenStreamColdCacheFallsBackToMapModel(t *testing.T) {
 	assert.Equal(t, "claude-opus-4.8", rt.sentModels[0], "dated name maps to claude-opus-4.8 via the static fallback")
 }
 
+// TestOpenStreamColdCacheSendsKiroIdAsNamed: with no list at all, a Kiro id
+// the client named is sent as is. It used to collapse into "auto", which the
+// runtime rejects on both channels.
+func TestOpenStreamColdCacheSendsKiroIdAsNamed(t *testing.T) {
+	rt := newFakeRuntime(t)
+	rt.modelsError["Bearer a"] = true
+	s := serverWithPool(t, rt, "a")
+
+	stream, err := s.openStream(context.Background(), &kiroRequest{}, msgAreq("gpt-6-luna"))
+	require.NoError(t, err)
+	require.NotNil(t, stream)
+	stream.Close()
+
+	require.Len(t, rt.sentModels, 1)
+	assert.Equal(t, "gpt-6-luna", rt.sentModels[0])
+}
+
+// TestOpenStreamColdCacheRefusesAuto: "auto" names no model without a list,
+// so nothing is sent.
+func TestOpenStreamColdCacheRefusesAuto(t *testing.T) {
+	rt := newFakeRuntime(t)
+	rt.modelsError["Bearer a"] = true
+	s := serverWithPool(t, rt, "a")
+
+	_, err := s.openStream(context.Background(), &kiroRequest{}, msgAreq("auto"))
+	require.ErrorIs(t, err, errModelListUnavailable)
+	assert.Empty(t, rt.sentModels, "auto must not be sent")
+}
+
+// TestOpenStreamAutoMovesOnToAnAccountWithAList: an account whose list is
+// unavailable does not end the search for "auto".
+func TestOpenStreamAutoMovesOnToAnAccountWithAList(t *testing.T) {
+	rt := newFakeRuntime(t)
+	rt.modelsError["Bearer a"] = true
+	rt.modelsFor["Bearer b"] = []kiroModelInfo{{ModelID: "gpt-6-luna", Default: true}}
+	s := serverWithPool(t, rt, "a", "b")
+
+	stream, err := s.openStream(context.Background(), &kiroRequest{}, msgAreq("auto"))
+	require.NoError(t, err)
+	require.NotNil(t, stream)
+	stream.Close()
+
+	assert.Equal(t, []string{"gpt-6-luna"}, rt.sentModels)
+	assert.Equal(t, []string{"Bearer b"}, rt.sendTokens)
+}
+
+// TestOpenStreamStaleListOutlivesAFailedRefresh: when the refresh of an
+// account's model list fails, its last good list, however old, still resolves
+// the model. An INVALID_MODEL_ID rejection drops that list for good.
+func TestOpenStreamStaleListOutlivesAFailedRefresh(t *testing.T) {
+	rt := newFakeRuntime(t)
+	rt.modelsFor["Bearer a"] = []kiroModelInfo{{ModelID: "gpt-6-luna", Default: true}}
+	s := serverWithPool(t, rt, "a")
+
+	stream, err := s.openStream(context.Background(), &kiroRequest{}, msgAreq("auto"))
+	require.NoError(t, err)
+	require.NotNil(t, stream)
+	stream.Close()
+
+	// Let the cached list expire, then make the refresh fail.
+	s.modelsMu.Lock()
+	entry := s.modelsCache["a"]
+	entry.fetched = time.Now().Add(-2 * modelsCacheTTL)
+	s.modelsCache["a"] = entry
+	s.modelsMu.Unlock()
+	rt.modelsError["Bearer a"] = true
+
+	stream, err = s.openStream(context.Background(), &kiroRequest{}, msgAreq("auto"))
+	require.NoError(t, err, "the last good list resolves the model")
+	require.NotNil(t, stream)
+	stream.Close()
+	assert.Equal(t, []string{"gpt-6-luna", "gpt-6-luna"}, rt.sentModels)
+
+	// An INVALID_MODEL_ID rejection drops that stale list for good: the
+	// rejection surfaces, and a later "auto" has nothing left to resolve to.
+	rt.invalidModel["Bearer a"] = true
+	_, err = s.openStream(context.Background(), &kiroRequest{}, msgAreq("auto"))
+	require.Error(t, err)
+	var rejected *kiroHTTPError
+	require.ErrorAs(t, err, &rejected)
+	assert.Equal(t, "INVALID_MODEL_ID", rejected.reason())
+
+	_, err = s.openStream(context.Background(), &kiroRequest{}, msgAreq("auto"))
+	require.ErrorIs(t, err, errModelListUnavailable)
+	assert.Len(t, rt.sentModels, 3, "the rejected list is not reused")
+}
+
+// TestMessagesModelListUnavailableReturns503: with no model list anywhere and
+// "auto" requested, the client gets a retryable 503 instead of a 400 for a
+// model the service invented.
+func TestMessagesModelListUnavailableReturns503(t *testing.T) {
+	rt := newFakeRuntime(t)
+	rt.modelsError["Bearer a"] = true
+	s := serverWithPool(t, rt, "a")
+
+	body := `{"model":"auto","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(body)))
+
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"type":"api_error"`)
+	assert.Empty(t, rt.sentModels, "nothing is sent without a resolvable model")
+}
+
 // ---------------------------------------------------------------------------
 // Quota-classification regressions: a healthy account must not be starved by
 // usage-shape or usage-fetch problems while another account is depleted.

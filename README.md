@@ -245,7 +245,7 @@ http://127.0.0.1:27890/health      # 健康检查
 
 > 还可能包含 `deepseek-3.2`、`glm-5`、`minimax-m2.x`、`qwen3-coder-next` 等。
 
-**模型名映射**：可直接用上面的 ID；也接受常见 Anthropic 名称（含 `opus` / `sonnet` / `haiku` 关键字会自动映射；未知名默认 `auto`）。
+**模型名映射**：可直接用上面的 ID；也接受常见 Anthropic 名称（含 `opus` / `sonnet` / `haiku` 关键字会自动映射到对应系列）。其他名字原样交给后端：账号的模型列表暂时取不到时也按原名发送，此时 `auto` 解析不出具体模型，返回可重试的 503。
 
 ### effort（推理强度）
 - 来源：请求体的 `output_config.effort`（Anthropic 原生字段）优先，其次 `reasoning_effort`（OpenAI 风格别名）。

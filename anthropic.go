@@ -274,8 +274,9 @@ type anthropicUsage struct {
 // Model mapping.
 // ---------------------------------------------------------------------------
 
-// knownKiroModels are IDs that pass straight through to Kiro. This is the set
-// advertised by ListAvailableModels; unknown IDs fall back to keyword mapping.
+// knownKiroModels are IDs that pass straight through to Kiro. They are checked
+// before the keyword mapping, which would otherwise rewrite a current id such
+// as claude-sonnet-5 to claude-sonnet-4.5.
 var knownKiroModels = map[string]bool{
 	"auto":              true,
 	"claude-sonnet-5":   true,
@@ -294,7 +295,12 @@ var knownKiroModels = map[string]bool{
 	"qwen3-coder-next":  true,
 }
 
-// mapModel translates an Anthropic model name to a Kiro modelId.
+// mapModel translates an Anthropic model name to a Kiro modelId. It is the
+// last-resort guess for an account whose model list cannot be fetched; with a
+// list, resolveModel does the matching. Dated Anthropic names map to a current
+// Kiro id. Anything else is sent as the client named it: the runtime only
+// understands "auto" once it is resolved against a list, so an unknown id
+// must not collapse into it.
 func mapModel(model string) string {
 	model = strings.TrimSpace(model)
 	if model == "" {
@@ -314,11 +320,7 @@ func mapModel(model string) string {
 	case lower == "default" || lower == "auto":
 		return "auto"
 	}
-	// A dotted, Kiro-style id we don't explicitly know: pass through.
-	if strings.Contains(model, ".") {
-		return model
-	}
-	return "auto"
+	return model
 }
 
 // resolveModel maps a client-supplied model name to a concrete modelId from the

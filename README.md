@@ -7,7 +7,7 @@
 [![Conventional Commits](https://img.shields.io/badge/Conventional%20Commits-1.0.0-yellow)](https://www.conventionalcommits.org/en/v1.0.0/)
 [![Sponsor](https://img.shields.io/badge/sponsor-%E7%88%B1%E5%8F%91%E7%94%B5-ff69b4)](https://www.ifdian.net/item/db69bdce79e911f19e2f52540025c377)
 
-把 **Kiro**（Amazon Q Developer / CodeWhisperer）账号代理成 **Anthropic Messages API** 的本地服务。任何兼容 Anthropic 协议的客户端（Claude Code、各类 SDK 等）都能直接指向本服务，用上 Kiro 里的 Claude（以及 DeepSeek / GLM / MiniMax / Qwen 等）模型。
+把 **Kiro**（Amazon Q Developer / CodeWhisperer）账号代理成 **Anthropic Messages API** 的本地服务。任何兼容 Anthropic 协议的客户端（Claude Code、ZCode、各类 SDK 等）都能直接指向本服务，用上 Kiro 里的 Claude（以及 DeepSeek / GLM / MiniMax / Qwen 等）模型。
 
 单个静态二进制，内置 `upgrade` 自更新。默认监听 `127.0.0.1:17890`。
 
@@ -21,6 +21,7 @@
 - [前置条件](#前置条件)
 - [快速开始](#快速开始)
 - [与 Claude Code 集成](#与-claude-code-集成)
+- [与 ZCode 集成](#与-zcode-集成)
 - [命令](#命令)
   - [`serve` 参数](#serve-参数)
   - [管理页（`--admin-port`）](#管理页--admin-port)
@@ -62,7 +63,7 @@
 - **最大输出 tokens**：**Kiro 后端不强制执行 `max_tokens`**，实际输出长度由模型/effort 决定，`stop_reason` 基本不会是 `max_tokens`。`/v1/responses` 不转发该字段（kiro-cli 自己也不发）；回退通道仍按模型 schema clamp 后下发。
 - **模型能力发现** `GET /v1/models`：返回 `max_input_tokens`、`max_tokens`、`capabilities.effort`（上下文窗口、effort 档位）。
 - **账号池**：无主账号，所有请求按额度状态分层选号；同一会话在可用层内保持账号亲和，没有会话时 round-robin。账号来自管理页 IdC 登录；后台自动刷新令牌保活。池为空时 `/v1/messages` 返回 503。
-- **会话亲和**：请求头里的会话 ID（Claude Code、OpenCode、omp、Codex 都会自动发）在当前服务进程内映射为稳定的 Kiro 会话 ID（UUID），模型重建、重试和账号故障转移都复用该 ID；24 小时无活动后自动过期。没有会话的请求各自生成独立 UUID，服务重启不会保留映射。
+- **会话亲和**：请求头里的会话 ID（Claude Code、ZCode、OpenCode、omp、Codex 都会自动发）在当前服务进程内映射为稳定的 Kiro 会话 ID（UUID），模型重建、重试和账号故障转移都复用该 ID；24 小时无活动后自动过期。没有会话的请求各自生成独立 UUID，服务重启不会保留映射。
 - **令牌自动刷新**：池里每个账号快过期时都用 SSO-OIDC 自动续期并写回；刷新经 singleflight 去重，请求路径与后台保活不会对同一账号重复发起 `CreateToken`。
 - **profileArn 自动解析**：企业/IdC 账号走 `ListAvailableProfiles`，免费/社交登录用内置固定 ARN；结果随账号存储。
 - **出站代理**：所有到 AWS / Kiro 的请求都走代理，默认 `http://127.0.0.1:7890`，可覆盖或关闭。
@@ -117,7 +118,7 @@ export NO_PROXY=127.0.0.1,localhost
 
 设置了 `--api-key` 时，把 `ANTHROPIC_API_KEY` 设成同一个值即可。
 
-Claude Code 会自动发送 `x-claude-code-session-id`，OpenCode、omp、Codex 也各有自己的会话头，服务按下面的顺序取第一个非空的：`x-claude-code-session-id` → `x-session-affinity` → `x-session-id`（OpenCode 的 `X-Session-Id` 与 omp 的通用头同名）→ `x-opencode-session` → `x-opencode-session-id` → `session-id` → `thread-id` → `session_id`。`/v1/responses` 另外在没有会话头时取请求体的 `prompt_cache_key`。服务会先去除首尾空白；非空且不超过 1024 bytes 时，该值同时用于账号亲和与进程内 `conversationId` 复用。映射在 24 小时无活动后过期，服务重启后重新生成；没有可用会话时每个请求使用新的随机 UUID。本服务前面不要再放会往这些头里写「每请求唯一 ID」的网关：每个值都会在进程里占一个会话映射，一天后才回收，占满后新的会话会收到 503。
+Claude Code 会自动发送 `x-claude-code-session-id`，OpenCode、ZCode、omp、Codex 也各有自己的会话头，服务按下面的顺序取第一个非空的：`x-claude-code-session-id` → `x-session-affinity` → `x-session-id`（ZCode 与 omp 的通用头同名，OpenCode 的 `X-Session-Id` 也是它）→ `x-opencode-session` → `x-opencode-session-id` → `session-id` → `thread-id` → `session_id`。`/v1/responses` 另外在没有会话头时取请求体的 `prompt_cache_key`。服务会先去除首尾空白；非空且不超过 1024 bytes 时，该值同时用于账号亲和与进程内 `conversationId` 复用。映射在 24 小时无活动后过期，服务重启后重新生成；没有可用会话时每个请求使用新的随机 UUID。本服务前面不要再放会往这些头里写「每请求唯一 ID」的网关：每个值都会在进程里占一个会话映射，一天后才回收，占满后新的会话会收到 503。
 
 ### auto mode classifier 提示（Claude Code ≥ 2.1.278）
 
@@ -132,6 +133,22 @@ auto mode 下 Claude Code 会请求 API 服务端执行安全检查（请求体�
   }
 }
 ```
+
+## 与 ZCode 集成
+
+ZCode（2026-12-09 实测 4.2.0）通过「个人供应商」走 Anthropic Messages 协议接入。在 ZCode 的模型供应商设置里添加一个个人供应商，对应 `~/.zcode/v2/provider_config.json` 里的这几项：
+
+| 配置项 | 字段 | 值 |
+|---|---|---|
+| API 类型 | `api.type` | `anthropic-messages`（Anthropic） |
+| Base URL | `api.baseUrl` | `http://127.0.0.1:17890` |
+| API Key | `access.apiKey` | 服务的 `--api-key`；服务没设 key 时随意填一个 |
+| 模型 ID | `personalModelIds` | Kiro 的模型 ID，如 `gpt-6-luna`、`claude-sonnet-5` |
+
+- ZCode 每个请求都带 `x-session-id`（同一会话内不变），会话亲和与[提示缓存](#提示缓存按会话)直接生效，无需额外配置。
+- 模型的推理档位（`optionSpecs.reasoningLevel`）经请求的 `output_config.effort` 传给后端，未指定时按[默认顶格](#effort推理强度)处理。
+- 思考内容以 `thinking` 块下发，下一轮 ZCode 原样回传；本服务取该轮最后一个带签名的思考块回传给后端，详见[扩展思考](#扩展思考extended-thinking--reasoning)。
+- 已实测（`gpt-6-luna`）：连通性探测、多轮对话、思考块回传、工具调用闭环（按 ZCode 的请求形态回放）、工具结果里的图片（AI SDK 的 `tool_result` 图片形态）。
 
 ---
 

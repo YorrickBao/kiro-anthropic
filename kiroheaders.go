@@ -12,9 +12,10 @@ import (
 // ---------------------------------------------------------------------------
 // Client identity.
 //
-// The official kiro-cli (3.8.2, engine KAS 0.66.145) is the reference client
+// The official kiro-cli (3.9.0, engine KAS 0.66.153) is the reference client
 // for the Kiro backend. The values below reproduce what it puts on the wire,
-// captured with mitmproxy on 2026-12-07. kiro-cli talks to the backend through
+// captured with mitmproxy on 2026-12-07 (3.8.2) and again on 2026-12-09
+// (3.9.0). kiro-cli talks to the backend through
 // three HTTP stacks, each with its own identification, and every request this
 // service sends belongs to exactly one of them:
 //
@@ -34,10 +35,10 @@ const (
 	// kiroCLIVersion tracks the kiro-cli release train; bump it together with
 	// kasVersion and the versions in kiroOIDCUserAgent when the real CLI moves
 	// far enough ahead that an old version stands out.
-	kiroCLIVersion = "3.8.2"
+	kiroCLIVersion = "3.9.0"
 	// kasVersion is the version of the agent engine (KAS) that sends the model
 	// requests: the version half of the "KAS/" User-Agent segment.
-	kasVersion = "0.66.145"
+	kasVersion = "0.66.153"
 	// kiroNodeVersion is the Node.js runtime kiro-cli ships with: the
 	// "md/nodejs#" segment of the SDK user agents.
 	kiroNodeVersion = "22.23.4"

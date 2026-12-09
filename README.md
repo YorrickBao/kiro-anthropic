@@ -441,21 +441,22 @@ OpenAI 客户端   ──/v1/responses─────────►  (本地 :1
 | 2026-09-01 | **2.20.1**（Homebrew cask `kiro-cli`） | 首次系统性对齐 |
 | 2026-09-16 | **2.21.4**（`/Applications/Kiro CLI.app`） | UA 模板逐字未变（`KAS/` 空、无 `os/` 段），仅版本号对齐；2.21.4 新增的 `clientCacheConfig` / `InvokeMCP` / `x-amzn-kiro-profile-arn` / 社交刷新端点（`prod.<region>.auth.desktop.kiro.dev/refreshToken`）本版均未采用 |
 | 2026-12-07 | **3.8.2**（Homebrew cask，引擎 KAS 0.66.145） | 首次用 mitmproxy 抓真实请求并全面切换：推理改走 `POST /v1/responses`（`CreateResponse`），按账号的 `GetFeatureConfiguration` 自动分流，未开通的账号回退 `GenerateAssistantResponse`；身份面按请求类别分三组逐字对齐（见下表）；请求体 `origin` 改为 `KIRO_CLI`；SSO-OIDC 改发 Rust SDK 的 UA 与请求头，`clientName` 改为 `Kiro CLI`；模型请求、控制面与 SSO-OIDC 一律 HTTP/1.1 |
+| 2026-12-09 | **3.9.0**（Homebrew cask，引擎 KAS 0.66.153） | 仅版本号对齐：UA 模板与其余请求头逐字未变，只有 `KiroCLI/`、`KAS/`、`md/appVersion-` 三段随版本走（Node 22.23.4、`lang/rust/1.94.1` 未变）；同机重抓一次非交互式模型请求，`GetFeatureConfiguration`、控制面与 `POST /v1/responses` 的请求体形状、SSE 事件均不变。引擎在会话首个模型请求前重取开关的行为变化见下方「开关重取」。3.9.0 新增的企业推理网关响应 attestation（仅当企业用 `gatewayStatus` / `gatewayUrl` 把模型流量强制经自建网关转发时生效）与 `ListNotifications`（`in_app_notifications` 实验）本版均未采用 |
 
-对齐方式：身份面以 **mitmproxy 抓真实请求**为准（kiro-cli 遵循 `HTTPS_PROXY`；让 Node 侧用 `NODE_EXTRA_CA_CERTS`、Rust 侧用 `SSL_CERT_FILE` 信任抓包 CA 即可解密），线协议从二进制提取：smithy 客户端模型用 `strings` 即可（Rust 编译保留了 wire 字段名）；引擎 JS 以 zstd 帧内嵌（扫描魔数 `28 b5 2f fd` 后 `zstd -dc`），`CreateResponse` 的请求体拼装与 SSE 事件转换（`buildCreateResponseRequest` / `toResponsesInputMessages` / `buildDocumentParts` 及流事件的 switch）都在其中。核对以下要点；版本升级后建议重跑一遍：
+对齐方式：身份面以 **mitmproxy 抓真实请求**为准（kiro-cli 遵循 `HTTPS_PROXY`；让 Node 侧用 `NODE_EXTRA_CA_CERTS`、Rust 侧用 `SSL_CERT_FILE` 信任抓包 CA 即可解密），线协议从二进制提取：smithy 客户端模型用 `strings` 即可（Rust 编译保留了 wire 字段名）；引擎 JS 以 zstd 帧内嵌（扫描魔数 `28 b5 2f fd` 后 `zstd -dc`），`CreateResponse` 的请求体拼装与 SSE 事件转换（`buildCreateResponseRequest` / `toResponsesInputMessages` / `buildDocumentParts` 及流事件的 switch）都在其中。新旧两版对比时，旧版安装包可按版本号从 cask 的下载地址取回（`https://desktop-release.q.us-east-1.amazonaws.com/<版本>/kirocli-universal-darwin.zip`）；两份引擎 JS 解析成 AST 后按 `a(fn,"name")` 标签逐个比对函数体（短标识符归一化），字符串字面量的差集则用来发现新增的协议 token。核对以下要点；版本升级后建议重跑一遍：
 
 ### 客户端身份面清单（改动必须逐一核对，缺一不可）
 
 客户端身份不是一个字符串，而是**一组必须互相自洽的表面**。本项目曾因只改了其中一个面、且用了未经发点验证的字符串而错了一版（详见下方教训）：
 
-| 身份面 | 当前值（3.8.2，2026-12-07 抓包） | 代码位置 |
+| 身份面 | 当前值（3.9.0，2026-12-09 抓包；SSO-OIDC 一行仍是 2026-12-07 的 3.8.2 抓包） | 代码位置 |
 |---|---|---|
-| 模型请求 `POST /v1/responses` 的 `User-Agent` | `KiroCLI/3.8.2 KAS/0.66.145 os/<平台> md/appVersion-3.8.2 app/AmazonQ-For-CLI acp-client/kiro-cli-non-interactive`。`<平台>` 为 `macos` / `linux` / `windows`；交互式启动是 `os/darwin` 和 `acp-client/kiro-cli` | `kiroheaders.go` `kiroUserAgent` |
+| 模型请求 `POST /v1/responses` 的 `User-Agent` | `KiroCLI/3.9.0 KAS/0.66.153 os/<平台> md/appVersion-3.9.0 app/AmazonQ-For-CLI acp-client/kiro-cli-non-interactive`。`<平台>` 为 `macos` / `linux` / `windows`；交互式启动是 `os/darwin` 和 `acp-client/kiro-cli` | `kiroheaders.go` `kiroUserAgent` |
 | 模型请求其余头 | `Content-Type: application/json`、`x-amzn-kiro-origin: KIRO_CLI`、`x-amzn-codewhisperer-optout: true`、`x-amzn-kiro-profile: <profileArn>`、`Authorization`、`x-amzn-kiro-attempt: 1;max=3`、`x-amzn-kiro-fallback: 0;max=0`；HTTP/1.1 + `Connection: close`，无 `Accept-Encoding`，无任何 SDK 头 | `kiroheaders.go` `applyKiroModelHeaders` |
 | 控制面与回退通道（JS SDK） | `User-Agent: aws-sdk-js/1.0.0 ua/2.1 os/<os>#<内核版本> lang/js md/nodejs#22.23.4 api/<service>#1.0.0 m/N,E <app>`、`x-amz-user-agent: aws-sdk-js/1.0.0 <app>`、`amz-sdk-invocation-id`、`amz-sdk-request: attempt=1; max=N`。控制面 `<service>` 为 `kirocontrolplanebearer`，回退通道为 `kiroruntime`（其 `<app>` 各段用 `-` 连接）。不带 `x-amzn-codewhisperer-optout` | `kiroheaders.go` `kiroSDKClient` / `applyKiroSDKHeaders` |
 | 回退通道的 `x-amzn-kiro-agent-mode` | body 里的 `agentMode` 同时以该头发送（kiro-cli 的 SDK 绑定如此，2026-12-07 实测接受）。模型请求没有这个头 | `kiro.go` `sendGenerateAssistantResponse` |
 | 协议版本 | 模型请求、控制面与 SSO-OIDC 走 HTTP/1.1（抓包所见）。回退通道 `GenerateAssistantResponse` 是有意的偏离：走 HTTP/2 并在静默 30s 后发 PING——该通道后端不发保活帧，HTTP/1.1 下长时间的静默会被中间代理/网关在响应中途重置（`/v1/responses` 自带 keep-alive 事件，无此问题）；kiro-cli v3 本身不使用这个操作 | `httpclient.go` `newHTTPClient` / `newLegacyHTTPClient` |
-| SSO-OIDC（Rust SDK） | `User-Agent` 与 `x-amz-user-agent` 均为 `aws-sdk-rust/1.6.0 ua/2.1 api/ssooidc/1.100.0 os/<平台> lang/rust/1.94.1 m/E,N app/AmazonQ-For-CLI`；另有 `accept: */*`、`accept-encoding: gzip`、`amz-sdk-request: attempt=1; max=3`、`amz-sdk-invocation-id` | `kiroheaders.go` `kiroOIDCUserAgent` / `applyKiroOIDCHeaders`，`login.go` `postOIDC` |
+| SSO-OIDC（Rust SDK） | `User-Agent` 与 `x-amz-user-agent` 均为 `aws-sdk-rust/1.6.0 ua/2.1 api/ssooidc/1.100.0 os/<平台> lang/rust/1.94.1 m/E,N app/AmazonQ-For-CLI`；另有 `accept: */*`、`accept-encoding: gzip`、`amz-sdk-request: attempt=1; max=3`、`amz-sdk-invocation-id`。3.9.0 的二进制里 Rust SDK 依赖版本相同，`lang/rust/1.94.1` 也见于其 Rust 半发出的控制面请求 | `kiroheaders.go` `kiroOIDCUserAgent` / `applyKiroOIDCHeaders`，`login.go` `postOIDC` |
 | `origin` | 请求体里一律 `KIRO_CLI` | `kiroheaders.go` `kiroOrigin` |
 | IdC `RegisterClient` | `clientName: "Kiro CLI"`；scopes 为 kiro-cli 注册的三项（`completions` / `analysis` / `conversations`） | `login.go` |
 
@@ -463,7 +464,7 @@ OpenAI 客户端   ──/v1/responses─────────►  (本地 :1
 
 - 请求头顺序，以及 `Host` / `Content-Length` / `Connection` 的大小写由 net/http 决定（Node、Rust 客户端各不相同）；JS SDK 那组请求的 `User-Agent` 首字母大写（Node 发小写），否则 net/http 会再补一个自己的默认 UA。
 - `GetUsageLimits` 的 body 多带 `isEmailRequired: true`（kiro-cli 不发），管理页靠它按邮箱列出账号。
-- `RegisterClient` 走的是管理页的 authorization_code + PKCE（回环回调），所以带 `grantTypes` / `redirectUris` / `issuerUrl`；kiro-cli 3.8.2 的 PKCE 注册体没能抓到（它的登录走托管 auth portal），上表的 `clientName` 与 scopes 取自同一二进制的设备码注册。
+- `RegisterClient` 走的是管理页的 authorization_code + PKCE（回环回调），所以带 `grantTypes` / `redirectUris` / `issuerUrl`；kiro-cli 的 PKCE 注册体没能抓到（它的登录走托管 auth portal），上表的 `clientName` 与 scopes 取自 3.8.2 二进制的设备码注册，3.9.0 未重新核对。
 - `kiro:agent_continuation_id` 按会话与当前 run 确定性推导（kiro-cli 为随机值），重试可复现。
 - `tool_result` 的 `is_error` 在 `/v1/responses` 下表示为 `Error: ` 文本前缀（该接口的工具结果没有状态字段）。
 
@@ -477,7 +478,7 @@ OpenAI 客户端   ──/v1/responses─────────►  (本地 :1
 
 ### 协议面核对清单
 
-- **运行时（默认通道）**：`runtime.<region>.kiro.dev/v1/responses`（`CreateResponse`，JSON 请求 + SSE 响应，2026-12-07 抓包，形状见 `create_response.go`）。body 成员 `model` / `input` / `tools` / `stream` / `origin` / `profileArn` / `metadata`（`kiro:agent_mode`、`kiro:mode_identifier`、`kiro:conversation_id`（`sess_` 前缀）、`kiro:root_conversation_id`、`kiro:agent_continuation_id`）/ `reasoning.effort`；事件 `response.output_text.delta`、`response.reasoning_text.delta`、`response.output_item.added|done`（`function_call` / `reasoning`）、`response.function_call_arguments.delta|done`、`response.completed|incomplete`、`error` / `response.failed`，以 `data: [DONE]` 收尾。
+- **运行时（默认通道）**：`runtime.<region>.kiro.dev/v1/responses`（`CreateResponse`，JSON 请求 + SSE 响应，2026-12-07、2026-12-09 抓包，形状见 `create_response.go`）。body 成员 `model` / `input` / `tools` / `stream` / `origin` / `profileArn` / `metadata`（`kiro:agent_mode`、`kiro:mode_identifier`、`kiro:conversation_id`（`sess_` 前缀）、`kiro:root_conversation_id`、`kiro:agent_continuation_id`）/ `reasoning.effort`；事件 `response.output_text.delta`、`response.reasoning_text.delta`、`response.output_item.added|done`（`function_call` / `reasoning`）、`response.function_call_arguments.delta|done`、`response.completed|incomplete`、`error` / `response.failed`，以 `data: [DONE]` 收尾。
 - **分流开关**：`KiroRuntimeService.GetFeatureConfiguration`，`configuration` 的键是 `sha256("kiro-feature-config-key-salt-3e9b1d7a" + 实验名)`；`create_response_api` 的值为 `create_response` 即走默认通道（引擎同时看 `create_response_api_auxiliary`，本服务不区分主/辅请求）。同一响应里 `vibe_to_default_v2_routing_enabled` 为 true 时，默认模式的请求标 `default-v2`（`kiro:agent_mode` / `kiro:mode_identifier`），否则用 `--agent-mode` 的值。
 - **开关重取**（3.9.0 起）：开关尚未取到时，引擎会在会话的首个模型请求前无视失败退避再取一次 `GetFeatureConfiguration`，每个退避周期至多一次；本服务同样处理。
 - **运行时（回退通道）**：`runtime.<region>.kiro.dev` + `X-Amz-Target: KiroRuntimeService.GenerateAssistantResponse`；请求成员 `conversationState` / `profileArn` / `additionalModelRequestFields` / `agentMode`，`userInputMessage` 成员 `content` / `modelId` / `origin` / `userInputMessageContext` / `images` / `documents` / `cachePoint`（2026-12-07 实测接受）。
@@ -509,7 +510,7 @@ VERSION=1.0.0 ./build.sh   # 打版本号进二进制
 ```
 main.go          CLI 入口（cobra）、参数、代理解析、启动
 httpclient.go    出站 HTTP 客户端（代理感知；默认 HTTP/1.1，回退通道 HTTP/2 + PING 保活）
-kiroheaders.go   客户端身份：kiro-cli 3.8.2 的 UA 与请求头，按请求类别分三组
+kiroheaders.go   客户端身份：kiro-cli 3.9.0 的 UA 与请求头，按请求类别分三组
 selector.go      额度分层选号、round-robin / session rendezvous affinity、lease 复核
 conversation_registry.go  Claude Code session → conversation UUID 内存映射与 TTL 清理
 eventstream.go   AWS vnd.amazon.eventstream 解码（基于 smithy-go），回退通道使用

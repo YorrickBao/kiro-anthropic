@@ -24,7 +24,8 @@ import (
 // `input` list of items (the system prompt and every turn), tools are a
 // top-level list, per-model knobs live in `reasoning`, and the reply is an
 // OpenAI-Responses-style SSE stream. Shapes below follow the engine's
-// serializer (KAS 0.66.145), confirmed against captured traffic on 2026-12-07.
+// serializer (KAS 0.66.153), confirmed against captured traffic on
+// 2026-12-07 and 2026-12-09.
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------

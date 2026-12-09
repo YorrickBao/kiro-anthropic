@@ -12,7 +12,7 @@ import (
 )
 
 func TestKiroUserAgent(t *testing.T) {
-	// Exact template observed on the wire for kiro-cli 3.8.2's model requests.
+	// Exact template observed on the wire for kiro-cli 3.9.0's model requests.
 	want := "KiroCLI/" + kiroCLIVersion + " KAS/" + kasVersion +
 		" os/" + kiroUAPlatform() +
 		" md/appVersion-" + kiroCLIVersion +
@@ -36,7 +36,7 @@ func TestKiroSDKOS(t *testing.T) {
 }
 
 func TestKiroSDKUserAgent(t *testing.T) {
-	// Templates observed on the wire for kiro-cli 3.8.2's JavaScript SDK calls.
+	// Templates observed on the wire for kiro-cli 3.9.0's JavaScript SDK calls.
 	sdk := "aws-sdk-js/1.0.0 ua/2.1 os/" + kiroSDKOS() +
 		" lang/js md/nodejs#" + kiroNodeVersion + " api/"
 	segments := kiroAppSegments()

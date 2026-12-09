@@ -291,9 +291,10 @@ http://127.0.0.1:27890/health      # 健康检查
   - 流式：`content_block_start {type:"thinking"}` → 若干 `thinking_delta` → 一个 `signature_delta` → `content_block_stop`，然后才是正文 `text` 块。
   - 非流式：`content` 数组里包含 `{"type":"thinking","thinking":"...","signature":"..."}`。
   - 被后端加密的推理映射为 `redacted_thinking` 块（`data` 字段）。
-- **默认开启**：只要模型产出思考内容就透传（思考块始终排在正文之前）。请求带 `thinking: {"type":"disabled"}` 时不下发思考块，并把 effort 降到该模型最低档；`thinking: {"type":"enabled", "budget_tokens": N}` 按开启处理（`budget_tokens` 会被接收但不映射为 effort 档位，Kiro 用的是 effort 而非 token 预算）。
+  - 签名在正文之后才下发的模型（2026-12-09 实测 `gpt-6-luna`）：先是一个不带 `signature_delta` 的 `thinking` 块，正文（或 `tool_use`）之后再来一个 `thinking_delta` 为 `...` 并带 `signature_delta` 的 `thinking` 块。
+- **默认开启**：只要模型产出思考内容就透传（思考块按后端下发的顺序出现）。请求带 `thinking: {"type":"disabled"}` 时不下发思考块，并把 effort 降到该模型最低档；`thinking: {"type":"enabled", "budget_tokens": N}` 按开启处理（`budget_tokens` 会被接收但不映射为 effort 档位，Kiro 用的是 effort 而非 token 预算）。
 - **多轮回传**：客户端把上一轮的 `thinking` / `redacted_thinking` 块（含 `signature`）放进 `messages` 历史时，会原样回传给后端（`/v1/responses` 下为 reasoning 项，`GenerateAssistantResponse` 下为 `assistantResponseMessage.reasoningContent`），以保持思考链连续。若后端判定签名失效（`THINKING_SIGNATURE_INVALID`，常见于上下文压缩后），会自动剥离历史里的推理内容并重试一次（仅对流开始前的 400 校验错误生效）。
-  - **每个 assistant 轮次仅回传首个思考块**：一轮 assistant 消息只对应一个 reasoning 项（`reasoningText` 或 `redactedContent` 二选一）。若某个 assistant 消息里有多个思考块（如交错思考 + 多次工具调用），只回传第一个，其余思考块会被丢弃（其正文 `text` 仍保留）。
+  - **每个 assistant 轮次只回传一个 reasoning 项**（`reasoningText` 或 `redactedContent` 二选一），取该轮**最后一个带签名的思考块**（`thinking` 与 `signature` 都非空）或 `redacted_thinking` 块，与 kiro-cli 的封存规则一致。签名在正文之后才下发的模型会把签名放在第二个思考块里，客户端把两块原样回传时签名因此不会丢。整轮都没有带签名的思考块时才回传第一个思考块（无签名）；其余思考块丢弃，其正文 `text` 与 `tool_use` 仍保留。
 
 ### 图片
 - 支持 user 消息中的图片：`png` / `jpeg` / `gif` / `webp`。

@@ -632,6 +632,9 @@ func convertMessage(m anthropicMessage, modelID string) (kiroMessage, error) {
 		am := &kiroAssistantMessage{}
 		var text strings.Builder
 		var hasCacheBreakpoint bool
+		// unsigned holds the first thinking block without a signature, kept
+		// only for a turn that has no sealed reasoning.
+		var unsigned *kiroReasoningContent
 		for _, b := range blocks {
 			if b.CacheControl != nil {
 				hasCacheBreakpoint = true
@@ -642,14 +645,27 @@ func convertMessage(m anthropicMessage, modelID string) (kiroMessage, error) {
 			case "thinking":
 				// Round-trip extended thinking (with its signature) so the
 				// backend can validate the reasoning chain on the next turn.
-				// The ReasoningContent union holds one member; first wins.
-				if am.ReasoningContent == nil && (b.Thinking != "" || b.Signature != "") {
-					am.ReasoningContent = &kiroReasoningContent{
-						ReasoningText: &kiroReasoningText{Text: b.Thinking, Signature: b.Signature},
-					}
+				// The ReasoningContent union holds one member per turn: the
+				// last sealed block, meaning one carrying both text and
+				// signature. This is the engine's rule, and it keeps the
+				// signature on models that sign only after the answer: the
+				// backend then streams the visible reasoning unsigned and
+				// closes a second reasoning item, text "...", that carries
+				// the signature. Unsigned reasoning is replayed only when the
+				// turn has no sealed block.
+				if b.Thinking == "" && b.Signature == "" {
+					continue
+				}
+				rc := &kiroReasoningContent{
+					ReasoningText: &kiroReasoningText{Text: b.Thinking, Signature: b.Signature},
+				}
+				if b.Thinking != "" && b.Signature != "" {
+					am.ReasoningContent = rc
+				} else if unsigned == nil {
+					unsigned = rc
 				}
 			case "redacted_thinking":
-				if am.ReasoningContent == nil && b.Data != "" {
+				if b.Data != "" {
 					am.ReasoningContent = &kiroReasoningContent{RedactedContent: b.Data}
 				}
 			case "tool_use":
@@ -661,6 +677,9 @@ func convertMessage(m anthropicMessage, modelID string) (kiroMessage, error) {
 					Input:     objectToolInput(b.Input),
 				})
 			}
+		}
+		if am.ReasoningContent == nil {
+			am.ReasoningContent = unsigned
 		}
 		if hasCacheBreakpoint {
 			am.CachePoint = &kiroCachePoint{Type: "default"}

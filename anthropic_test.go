@@ -723,6 +723,63 @@ func TestBuildKiroRequestRedactedThinkingHistory(t *testing.T) {
 	assert.Equal(t, "ENC==", am.ReasoningContent.RedactedContent)
 }
 
+// A turn replays as one reasoning item: its last sealed thinking block. Models
+// that sign only after the answer stream the visible reasoning unsigned and
+// close a second reasoning item, text "...", that carries the signature, so a
+// client echoing every block back must not lose it.
+func TestBuildKiroRequestThinkingHistoryLastSealed(t *testing.T) {
+	tests := []struct {
+		name   string
+		blocks string
+		text   string
+		sig    string
+	}{
+		{
+			name:   "signature carrier after the answer",
+			blocks: `[{"type":"thinking","thinking":"visible reasoning","signature":""},{"type":"text","text":"Hi!"},{"type":"thinking","thinking":"...","signature":"SIG=="}]`,
+			text:   "...",
+			sig:    "SIG==",
+		},
+		{
+			name:   "signature carrier after a tool call",
+			blocks: `[{"type":"thinking","thinking":"visible reasoning"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}},{"type":"thinking","thinking":"...","signature":"SIG=="}]`,
+			text:   "...",
+			sig:    "SIG==",
+		},
+		{
+			name:   "interleaved with tool calls keeps the last sealed block",
+			blocks: `[{"type":"thinking","thinking":"first","signature":"S1"},{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}},{"type":"thinking","thinking":"second","signature":"S2"},{"type":"tool_use","id":"toolu_2","name":"Bash","input":{"command":"pwd"}}]`,
+			text:   "second",
+			sig:    "S2",
+		},
+		{
+			name:   "no sealed block keeps the first",
+			blocks: `[{"type":"thinking","thinking":"first"},{"type":"text","text":"a"},{"type":"thinking","thinking":"second"}]`,
+			text:   "first",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			areq := &anthropicRequest{
+				Model: "gpt-6-luna",
+				Messages: []anthropicMessage{
+					{Role: "user", Content: json.RawMessage(`"hihi"`)},
+					{Role: "assistant", Content: json.RawMessage(tt.blocks)},
+					{Role: "user", Content: json.RawMessage(`"and now?"`)},
+				},
+			}
+			k, err := buildKiroRequest(&Config{}, areq)
+			require.NoError(t, err)
+			am := k.ConversationState.History[1].AssistantResponseMessage
+			require.NotNil(t, am)
+			require.NotNil(t, am.ReasoningContent)
+			require.NotNil(t, am.ReasoningContent.ReasoningText)
+			assert.Equal(t, tt.text, am.ReasoningContent.ReasoningText.Text)
+			assert.Equal(t, tt.sig, am.ReasoningContent.ReasoningText.Signature)
+		})
+	}
+}
+
 func TestStripReasoningFromHistory(t *testing.T) {
 	kreq := &kiroRequest{ConversationState: kiroConversationState{History: []kiroMessage{
 		{UserInputMessage: &kiroUserInputMessage{Content: "hi"}},

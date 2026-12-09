@@ -28,6 +28,7 @@
 - [模型与能力](#模型与能力)
   - [effort（推理强度）](#effort推理强度)
   - [最大输出 tokens](#最大输出-tokens)
+  - [提示缓存（按会话）](#提示缓存按会话)
   - [扩展思考（extended thinking / reasoning）](#扩展思考extended-thinking--reasoning)
   - [图片](#图片)
 - [API 端点](#api-端点)
@@ -54,7 +55,7 @@
 - **工具调用 / 函数调用**：完整的 `tools` → `tool_use` → `tool_result` 多轮闭环。
 - **图片输入**：`png` / `jpeg` / `gif` / `webp`（已实测可正常识图）。支持 base64，也支持远程 `url`（下载后内联为 base64，带 SSRF 防护、15s 超时与 10MB 上限）。
 - **文档输入**：user 消息中的 `document` 块（base64，`application/pdf` / `text/plain` / `text/markdown` / `text/csv` 等）会转发给后端：`/v1/responses` 下映射为 `input_file` part（`filename` + data URL），`GenerateAssistantResponse` 下映射为 Kiro 的 `documents` 字段；`text` source 自动重编码为 base64；不支持的 media type 留 `[unsupported document omitted]` 提示。文档名由 `title` 清洗而来（去掉扩展名、其余非法字符换成 `-`），与 kiro-cli 相同。**能否读到内容取决于模型和类型**：不支持的模型，后端要么回 400（`Unsupported file type` / `document_model_not_supported`），要么收下却不交给模型（2026-12-08 实测：`grok-4.7` 能读 PDF；`kimi-k3` 报 400；`glm-5`、`deepseek-3.2` 看不到文件；纯文本 `txt` 连 `grok-4.7` 也读不到）。线形与 kiro-cli 引擎一致，这是后端侧行为。
-- **提示缓存**：后端的前缀缓存按会话（`kiro:conversation_id`）划分：同一会话里之前发过的输入，后续请求按折扣计费（2026-12-08 实测 `kimi-k3` 约为全价的 13%，存活至少 5 分钟；`minimax-m2.1` 没有折扣），换一个会话 ID 就全价。所以多轮对话要带上会话（见下面的「会话亲和」），否则每个请求都是新会话。`POST /v1/responses` 下不需要断点，请求里的 `cache_control` 会被忽略；回退到 `GenerateAssistantResponse` 的账号才会把 `cache_control` 断点翻译成 `cachePoint`（`{"type":"default"}`）。
+- **提示缓存**：后端的前缀缓存按会话（`kiro:conversation_id`）划分：同一会话里之前发过的输入，后续请求按折扣计费，换一个会话 ID 就全价；只有部分模型有这个折扣（实测表见[提示缓存](#提示缓存按会话)）。所以多轮对话要带上会话（见下面的「会话亲和」），否则每个请求都是新会话。`POST /v1/responses` 下不需要断点，请求里的 `cache_control` 会被忽略；回退到 `GenerateAssistantResponse` 的账号才会把 `cache_control` 断点翻译成 `cachePoint`（`{"type":"default"}`）。
 - **系统提示词**：`system` 注入为历史首组 user/assistant 消息下发（实测 Kiro runtime 至今仍拒绝顶层 `systemPrompt` 字段，400 "Improperly formed request"）。
 - **推理 effort**：读取请求里的 `output_config.effort` / `reasoning_effort`，**未指定时默认顶格**，并按每个模型的档位自动 clamp。
 - **扩展思考（extended thinking）**：模型的思考过程通过 Anthropic 原生的 `thinking` / `redacted_thinking` 内容块透传（流式下发 `thinking_delta` + `signature_delta`）。多轮对话时思考块连同 `signature` 回传给后端（`/v1/responses` 下封装为 reasoning 项的 `encrypted_content` 信封）；若后端判定签名失效（`THINKING_SIGNATURE_INVALID`），自动剥离推理内容并重试一次。请求侧 `thinking: {type:"disabled"}` 会关闭思考块并把 effort 降到最低档。
@@ -256,6 +257,35 @@ http://127.0.0.1:27890/health      # 健康检查
 - **不强制执行**：实测 Kiro 后端忽略 `max_tokens` 上限——即便下发 `max_tokens=1024`，模型仍会按需输出到自然结束（`stop_reason=end_turn`）。因此不要依赖 `max_tokens` 截断输出，`stop_reason` 也基本不会是 `max_tokens`。
 - `/v1/responses` 不转发该字段（kiro-cli 的请求里没有它）。回退到 `GenerateAssistantResponse` 的账号按模型 schema（`[min, max]`）clamp 后下发到 `additionalModelRequestFields`；不支持该字段的模型不下发。
 
+### 提示缓存（按会话）
+
+`POST /v1/responses` 没有缓存断点，缓存由后端自动完成，作用域是会话（请求元数据里的 `kiro:conversation_id`，本服务为每个会话映射一个稳定值）：
+
+- **同一会话里，之前发过的输入在后续请求中按折扣计费**，只有新增的部分（新的用户消息和模型输出）按全价。
+- **换一个会话 ID 就全价**，哪怕内容一字不差。后端自己的 `prompt_cache_key` 字段不起作用。
+- **缓存的是「之前某次请求的完整输入」这个前缀**：在历史后面追加新一轮能命中；改写了之前的轮次（比如压缩上下文之后）则要重新付全价。
+- **存活至少 5.5 分钟**（`kimi-k3` 实测），更久没测。
+
+只有部分模型有折扣。后端只回报 `kiro:credits`，不回报缓存命中数，下表是同一会话连续请求实测扣的 credits（约 6K tokens 的首轮输入，2026-12-09，经出站代理）：
+
+| 模型 | 第 1 轮 | 第 2 轮 | 第 3 轮 | 第 2 轮 ÷ 第 1 轮 |
+|---|---|---|---|---|
+| `gpt-6-luna` | 0.0180 | 0.0019 | 0.0019 | 11% |
+| `gpt-5.6-luna` | 0.0588 | 0.0064 | 0.0064 | 11% |
+| `gpt-5.6-sol` | 0.4306 | 0.0463 | 0.0464 | 11% |
+| `gpt-5.6-terra` | 0.2155 | 0.0234 | 0.0234 | 11% |
+| `grok-4.7` | 0.1788 | 0.0482 | 0.0488 | 27% |
+| `kimi-k3` | 0.2548 | 0.0371 | 0.0352 | 15% |
+| `minimax-m2.1` | 0.0272 | 0.0270 | — | 99% |
+| `minimax-m2.5` | 0.0465 | 0.0458 | — | 99% |
+| `deepseek-3.2` | 0.0513 | 0.0513 | — | 100% |
+| `glm-5` | 0.1054 | 0.1054 | — | 100% |
+| `qwen3-coder-next` | 0.0128 | 0.0128 | — | 100% |
+
+前六个模型的第 2、3 轮是在历史后面追加新一轮；后五个只测了同会话原样重发，记在「第 2 轮」一列。每轮费用里含模型输出的全价，所以比例高于输入本身的折扣：首轮放大到约 40K tokens 时，`kimi-k3` 从 1.30 降到 0.139（11%）。Claude 系列没测，手头账号的目录里没有。
+
+所以多轮对话必须带上会话（见[功能特性](#功能特性)里的「会话亲和」），否则每个请求都是新会话，每一轮都为全部历史付全价。回退到 `GenerateAssistantResponse` 的账号走另一套机制：本服务把请求里的 `cache_control` 断点翻译成 `cachePoint`（`{"type":"default"}`）。
+
 ### 扩展思考（extended thinking / reasoning）
 - Kiro 后端流式下发思考内容：`/v1/responses` 先发若干 `response.reasoning_text.delta`，再在 reasoning 项完成时（`response.output_item.done`）带回含 `signature` 的 `encrypted_content` 信封；回退通道 `GenerateAssistantResponse` 则是 `reasoningContentEvent`（先 `text` 分片，末尾一帧 `signature`）。本服务将其翻译为 Anthropic 的思考内容块：
   - 流式：`content_block_start {type:"thinking"}` → 若干 `thinking_delta` → 一个 `signature_delta` → `content_block_stop`，然后才是正文 `text` 块。
@@ -451,7 +481,7 @@ OpenAI 客户端   ──/v1/responses─────────►  (本地 :1
 - **分流开关**：`KiroRuntimeService.GetFeatureConfiguration`，`configuration` 的键是 `sha256("kiro-feature-config-key-salt-3e9b1d7a" + 实验名)`；`create_response_api` 的值为 `create_response` 即走默认通道（引擎同时看 `create_response_api_auxiliary`，本服务不区分主/辅请求）。同一响应里 `vibe_to_default_v2_routing_enabled` 为 true 时，默认模式的请求标 `default-v2`（`kiro:agent_mode` / `kiro:mode_identifier`），否则用 `--agent-mode` 的值。
 - **运行时（回退通道）**：`runtime.<region>.kiro.dev` + `X-Amz-Target: KiroRuntimeService.GenerateAssistantResponse`；请求成员 `conversationState` / `profileArn` / `additionalModelRequestFields` / `agentMode`，`userInputMessage` 成员 `content` / `modelId` / `origin` / `userInputMessageContext` / `images` / `documents` / `cachePoint`（2026-12-07 实测接受）。
 - **控制面**：`management.<region>.kiro.dev` 的 AWS JSON 操作 `KiroControlPlaneBearerService.ListAvailableModels` / `GetUsageLimits` 与 `AmazonCodeWhispererService.ListAvailableProfiles`（2026-12-07 实测）。`ListAvailableModels` 响应含顶层 `defaultModel`，**真实线形为对象 `{"modelId":"auto"}`**，解析兼容裸字符串；并可能携带 `nextToken` 分页——本服务已实现跟随，上限 8 页。`GetUsageLimits` 的 CREDIT 条目带 `bonuses` / `addOnMetadata` 成员，宽松解析：形状意外时置空而不是让整个额度解码失败。
-- **已知差异**：模型目录按**出口**个性化——同一账号经代理与直连拿到的列表可能不同（无 Claude → 有 Claude），排查"模型缺失"问题时先确认出口路径。
+- **已知差异**：模型按**出口**个性化。模型目录因出口而异——同一账号经代理与直连拿到的列表可能不同（无 Claude → 有 Claude）；模型能否被后端接受也取决于出口——2026-12-09 实测同一账号的同一请求，`gpt-5.6-*` 直连返回 404 `Invalid model ID`，经出站代理则正常。排查"模型缺失"或"Invalid model ID"问题时先确认出口路径。
 
 注意：模型列表按账号/出口实时变化，代码中不注入任何静态模型；`fallbackModels` 仅在账号池完全无法获取列表时兜底 `/v1/models`。
 
